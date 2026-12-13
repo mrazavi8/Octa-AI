@@ -1,4 +1,3 @@
-import asyncio
 import html
 import logging
 import os
@@ -18,22 +17,27 @@ from telegram.ext import (
     filters,
 )
 
-# تنظیم لاگ‌ها برای بررسی دقیق در Deploy Logs ریل‌وی
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
 
+
+def clean_env(name: str, default: str = "") -> str:
+    """خواندن متغیر محیطی و حذف فاصله‌ها یا خطوط اضافه احتمالی هنگام کپی با موبایل"""
+    return os.getenv(name, default).strip()
+
+
 # --- تنظیمات خوانده‌شده از Variables در Railway ---
-TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-BRAND_NAME = os.getenv("BRAND_NAME", "استودیو اکتا")
-BRAND_BIO = os.getenv(
+TELEGRAM_BOT_TOKEN = clean_env("TELEGRAM_BOT_TOKEN")
+BRAND_NAME = clean_env("BRAND_NAME", "استودیو اکتا")
+BRAND_BIO = clean_env(
     "BRAND_BIO",
     "تخصصی در زمینه طراحی سایت، برندینگ و طراحی گرافیک",
 )
-MAX_HISTORY = int(os.getenv("MAX_HISTORY", "10"))
-STREAM_EDIT_INTERVAL = 0.85  # فاصله آپدیت پیام زنده (ثانیه) برای جلوگیری از محدودیت تلگرام
+MAX_HISTORY = int(clean_env("MAX_HISTORY", "10"))
+STREAM_EDIT_INTERVAL = 0.85
 
 DEFAULT_SYSTEM_PROMPT = (
     f"تو دستیار هوش مصنوعی رسمی مجموعه «{BRAND_NAME}» ({BRAND_BIO}) هستی.\n\n"
@@ -49,64 +53,88 @@ DEFAULT_SYSTEM_PROMPT = (
     "7. برای تأکید روی کلمات مهم از **کلمه** و برای فهرست‌ها از خط تیره (-) استفاده کن."
 )
 
-SYSTEM_PROMPT = os.getenv("SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT)
+SYSTEM_PROMPT = clean_env("SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT)
 
-# --- پیکربندی سریع و بدون تأخیر ارائه‌دهندگان رایگان ---
+
+def build_model_list(env_var: str, defaults: list[str]) -> list[str]:
+    custom = clean_env(env_var)
+    models = [custom] if custom else []
+    for m in defaults:
+        if m not in models:
+            models.append(m)
+    return models
+
+
+# --- پیکربندی چندمدلی ارائه‌دهندگان رایگان ---
 PROVIDERS = []
 
-if os.getenv("GEMINI_API_KEY"):
+if clean_env("GEMINI_API_KEY"):
     PROVIDERS.append(
         {
             "name": "Google Gemini",
             "client": AsyncOpenAI(
-                api_key=os.getenv("GEMINI_API_KEY"),
+                api_key=clean_env("GEMINI_API_KEY"),
                 base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-                timeout=15.0,
+                timeout=20.0,
                 max_retries=0,
             ),
-            "model": os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+            "models": build_model_list(
+                "GEMINI_MODEL",
+                [
+                    "gemini-2.5-flash",
+                    "gemini-2.5-flash-lite",
+                    "gemini-2.0-flash",
+                ],
+            ),
         }
     )
 
-if os.getenv("GROQ_API_KEY"):
+if clean_env("GROQ_API_KEY"):
     PROVIDERS.append(
         {
             "name": "Groq",
             "client": AsyncOpenAI(
-                api_key=os.getenv("GROQ_API_KEY"),
+                api_key=clean_env("GROQ_API_KEY"),
                 base_url="https://api.groq.com/openai/v1",
-                timeout=12.0,
+                timeout=15.0,
                 max_retries=0,
             ),
-            "model": os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
+            "models": build_model_list(
+                "GROQ_MODEL",
+                [
+                    "llama-3.3-70b-versatile",
+                    "openai/gpt-oss-120b",
+                    "llama-3.1-8b-instant",
+                ],
+            ),
         }
     )
 
-if os.getenv("OPENROUTER_API_KEY"):
+if clean_env("OPENROUTER_API_KEY"):
     PROVIDERS.append(
         {
             "name": "OpenRouter",
             "client": AsyncOpenAI(
-                api_key=os.getenv("OPENROUTER_API_KEY"),
+                api_key=clean_env("OPENROUTER_API_KEY"),
                 base_url="https://openrouter.ai/api/v1",
                 default_headers={"X-Title": BRAND_NAME},
-                timeout=15.0,
+                timeout=20.0,
                 max_retries=0,
             ),
-            "model": os.getenv("OPENROUTER_MODEL", "openrouter/free"),
+            "models": build_model_list("OPENROUTER_MODEL", ["openrouter/free"]),
         }
     )
 
-# حافظه موقت مکالمات هر کاربر
 user_histories: dict[int, deque] = defaultdict(lambda: deque(maxlen=MAX_HISTORY))
+last_errors: list[str] = []
+last_success_info: str = "هنوز پاسخ موفقی ثبت نشده است."
 
 
 def markdown_to_telegram_html(text: str) -> str:
-    """تبدیل ایمن Markdown به HTML استاندارد تلگرام برای نمایش صحیح بولد، کد و لیست‌ها"""
+    """تبدیل ایمن Markdown به HTML تلگرام"""
     code_blocks: list[str] = []
     inline_codes: list[str] = []
 
-    # ۱. استخراج بلوک‌های کد چندخطی
     def _save_code_block(match: re.Match) -> str:
         code = html.escape(match.group(2).strip("\n"))
         code_blocks.append(f"<pre><code>{code}</code></pre>")
@@ -119,38 +147,24 @@ def markdown_to_telegram_html(text: str) -> str:
         flags=re.DOTALL,
     )
 
-    # ۲. استخراج کدهای تک‌خطی
     def _save_inline_code(match: re.Match) -> str:
         code = html.escape(match.group(1))
         inline_codes.append(f"<code>{code}</code>")
         return f"\x00IC{len(inline_codes) - 1}\x00"
 
     text = re.sub(r"`([^`\n]+)`", _save_inline_code, text)
-
-    # ۳. ایمن‌سازی کاراکترهای خاص HTML
     text = html.escape(text)
-
-    # ۴. تبدیل تیترهای مارک‌داون به بولد
     text = re.sub(r"(?m)^#{1,6}\s+(.+)$", r"<b>\1</b>", text)
-
-    # ۵. تبدیل بولت‌های خط اول به نقطه تمیز برای خوانایی بهتر در فارسی
     text = re.sub(r"(?m)^[ \t]*[-*]\s+", "• ", text)
-
-    # ۶. تبدیل بولد (**متن** و __متن__)
     text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text, flags=re.DOTALL)
     text = re.sub(r"__(.+?)__", r"<b>\1</b>", text, flags=re.DOTALL)
-
-    # ۷. تبدیل ایتالیک (*متن*) بدون تداخل با ستاره‌های تکی
     text = re.sub(r"(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)", r"<i>\1</i>", text)
-
-    # ۸. تبدیل لینک‌ها
     text = re.sub(
         r"\[([^\]]+)\]\((https?://[^\s)]+)\)",
         r'<a href="\2">\1</a>',
         text,
     )
 
-    # ۹. بازگردانی بلوک‌ها و کدهای تک‌خطی
     for idx, code_html in enumerate(inline_codes):
         text = text.replace(f"\x00IC{idx}\x00", code_html)
     for idx, block_html in enumerate(code_blocks):
@@ -159,8 +173,7 @@ def markdown_to_telegram_html(text: str) -> str:
     return text
 
 
-def split_text_smart(text: str, max_len: int = 3800) -> list[str]:
-    """تقسیم هوشمند متن‌های طولانی از روی خطوط جدید تا تگ‌ها و جملات وسط راه قطع نشوند"""
+def split_text_smart(text: str, max_len: int = 3600) -> list[str]:
     if len(text) <= max_len:
         return [text]
 
@@ -179,9 +192,7 @@ def split_text_smart(text: str, max_len: int = 3800) -> list[str]:
 
 
 async def safe_edit_or_send(message, raw_text: str, update: Update) -> None:
-    """نمایش نهایی پاسخ با فرمت HTML تمیز و پشتیبان متن ساده در صورت خطای پارس"""
     chunks = split_text_smart(raw_text, max_len=3600)
-
     for idx, chunk in enumerate(chunks):
         formatted = markdown_to_telegram_html(chunk)
         if idx == 0:
@@ -199,8 +210,60 @@ async def safe_edit_or_send(message, raw_text: str, update: Update) -> None:
                 await update.message.reply_text(chunk)
 
 
-async def stream_ai_reply(user_id: int, user_text: str, status_message) -> str | None:
-    """دریافت زنده (Streaming) پاسخ از APIها با Failover آنی"""
+async def call_model(client: AsyncOpenAI, model: str, messages: list[dict], status_message) -> str:
+    """تلاش اول با استریم؛ در صورت ناسازگاری یا خروجی خالی، تلاش فوری به صورت عادی"""
+    collected = ""
+    last_edit = 0.0
+
+    try:
+        stream = await client.chat.completions.create(
+            model=model,
+            messages=messages,
+            temperature=0.6,
+            stream=True,
+        )
+        async for chunk in stream:
+            if not getattr(chunk, "choices", None):
+                continue
+            delta_obj = chunk.choices[0].delta
+            delta = getattr(delta_obj, "content", None) if delta_obj else None
+            if not delta:
+                continue
+
+            collected += delta
+            now = time.monotonic()
+            if now - last_edit >= STREAM_EDIT_INTERVAL and len(collected) < 3900:
+                preview = collected.replace("**", "") + " ▌"
+                try:
+                    await status_message.edit_text(preview)
+                    last_edit = now
+                except TelegramError:
+                    pass
+
+        if collected.strip():
+            return collected
+    except Exception as stream_exc:
+        # اگر خطای احراز هویت (401/403)، نبود مدل (404) یا سقف مصرف (429) باشد، دیگر حالت غیر استریم را تست نکن
+        err_str = str(stream_exc)
+        if any(code in err_str for code in ("401", "403", "404", "429")):
+            raise
+        logger.info("استریم روی %s ناموفق بود (%s)؛ تلاش مجدد بدون استریم...", model, err_str[:120])
+
+    # حالت پشتیبان بدون استریم (Non-Stream)
+    response = await client.chat.completions.create(
+        model=model,
+        messages=messages,
+        temperature=0.6,
+        stream=False,
+    )
+    if response.choices and response.choices[0].message and response.choices[0].message.content:
+        return response.choices[0].message.content
+    raise RuntimeError("پاسخ خالی از سرور دریافت شد.")
+
+
+async def generate_ai_reply(user_id: int, user_text: str, status_message) -> str:
+    global last_errors, last_success_info
+
     if not PROVIDERS:
         return "⚠️ هیچ کلید API هوش مصنوعی در تنظیمات سرور تعریف نشده است."
 
@@ -209,60 +272,30 @@ async def stream_ai_reply(user_id: int, user_text: str, status_message) -> str |
     messages.extend(list(history))
     messages.append({"role": "user", "content": user_text})
 
+    current_errors: list[str] = []
+
     for provider in PROVIDERS:
-        start_time = time.monotonic()
-        collected = ""
-        last_edit = 0.0
-
-        try:
-            stream = await provider["client"].chat.completions.create(
-                model=provider["model"],
-                messages=messages,
-                temperature=0.6,
-                max_tokens=2048,
-                stream=True,
-            )
-
-            async for chunk in stream:
-                if not chunk.choices:
-                    continue
-                delta = chunk.choices[0].delta.content
-                if not delta:
-                    continue
-
-                collected += delta
-                now = time.monotonic()
-
-                # آپدیت تدریجی پیام در تلگرام (حداکثر هر ۰.۸۵ ثانیه)
-                if now - last_edit >= STREAM_EDIT_INTERVAL and len(collected) < 3900:
-                    preview = collected.replace("**", "") + " ▌"
-                    try:
-                        await status_message.edit_text(preview)
-                        last_edit = now
-                    except TelegramError:
-                        pass
-
-            if collected.strip():
+        for model in provider["models"]:
+            start_time = time.monotonic()
+            try:
+                reply = await call_model(provider["client"], model, messages, status_message)
                 elapsed = time.monotonic() - start_time
+
                 history.append({"role": "user", "content": user_text})
-                history.append({"role": "assistant", "content": collected})
-                logger.info(
-                    "پاسخ موفق از %s (%s) در %.2f ثانیه.",
-                    provider["name"],
-                    provider["model"],
-                    elapsed,
-                )
-                return collected
+                history.append({"role": "assistant", "content": reply})
 
-        except Exception as exc:
-            logger.warning(
-                "خطا در %s (%s): %s — سوئیچ آنی به پشتیبان بعدی...",
-                provider["name"],
-                provider["model"],
-                exc,
-            )
-            continue
+                last_success_info = f"{provider['name']} ({model}) در {elapsed:.2f} ثانیه"
+                last_errors = current_errors
+                logger.info("پاسخ موفق از %s", last_success_info)
+                return reply
 
+            except Exception as exc:
+                short_err = f"{provider['name']} [{model}]: {type(exc).__name__} - {str(exc)[:180]}"
+                current_errors.append(short_err)
+                logger.warning("خطا در %s", short_err)
+                continue
+
+    last_errors = current_errors
     return "الان سرورهای هوش مصنوعی شلوغ هستند؛ لطفاً چند ثانیه دیگر دوباره پیام بدهید."
 
 
@@ -284,6 +317,22 @@ async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await update.message.reply_text("حافظه گفت‌وگو پاک شد. بفرما، از کجا شروع کنیم؟")
 
 
+async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """نمایش وضعیت سرویس‌ها و آخرین خطای دریافتی برای عیب‌یابی سریع"""
+    provider_summary = (
+        "\n".join(f"• {p['name']}: {', '.join(p['models'])}" for p in PROVIDERS)
+        if PROVIDERS
+        else "هیچ سرویسی فعال نیست"
+    )
+    errors_text = "\n".join(f"• {e}" for e in last_errors[-6:]) if last_errors else "خطایی ثبت نشده است."
+    msg = (
+        f"<b>وضعیت سرویس‌های فعال:</b>\n{html.escape(provider_summary)}\n\n"
+        f"<b>آخرین پاسخ موفق:</b>\n{html.escape(last_success_info)}\n\n"
+        f"<b>آخرین خطاها:</b>\n<code>{html.escape(errors_text)}</code>"
+    )
+    await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.message.text:
         return
@@ -295,15 +344,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         chat_id=update.effective_chat.id, action=ChatAction.TYPING
     )
 
-    # ارسال پیام موقت برای تجربه پاسخ‌دهی فوری
     status_message = await update.message.reply_text("⏳")
-
-    reply = await stream_ai_reply(user_id, user_text, status_message)
-    if reply:
-        await safe_edit_or_send(status_message, reply, update)
+    reply = await generate_ai_reply(user_id, user_text, status_message)
+    await safe_edit_or_send(status_message, reply, update)
 
 
 def main() -> None:
+    if not TELEGRAM_BOT_TOKEN:
+        raise RuntimeError("متغیر TELEGRAM_BOT_TOKEN تعریف نشده است.")
     if not PROVIDERS:
         logger.error("هیچ کلید API تعریف نشده است!")
 
@@ -315,6 +363,7 @@ def main() -> None:
     )
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("reset", reset_command))
+    app.add_handler(CommandHandler("debug", debug_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     logger.info(
