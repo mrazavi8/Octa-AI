@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import html
 import io
@@ -7,7 +8,15 @@ import re
 import time
 from collections import defaultdict, deque
 
-from openai import AsyncOpenAI, NotFoundError
+from openai import (
+    APIConnectionError,
+    APITimeoutError,
+    AsyncOpenAI,
+    AuthenticationError,
+    NotFoundError,
+    PermissionDeniedError,
+    RateLimitError,
+)
 from telegram import Message, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, TelegramError
@@ -24,6 +33,18 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
+
+# خطاهایی که نباید روی همان مدل در حالت غیراستریم دوباره امتحان شوند
+NON_RETRY_STREAM_ERRORS = (
+    APITimeoutError,
+    APIConnectionError,
+    AuthenticationError,
+    PermissionDeniedError,
+    RateLimitError,
+    NotFoundError,
+    TimeoutError,
+    asyncio.TimeoutError,
+)
 
 
 def clean_env(name: str, default: str = "") -> str:
@@ -59,7 +80,7 @@ BRAND_BIO = clean_env(
 )
 MAX_HISTORY = int(clean_env("MAX_HISTORY", "10"))
 STREAM_EDIT_INTERVAL = 0.85
-MAX_IMAGE_BYTES = 10 * 1024 * 1024  # حداکثر ۱۰ مگابایت برای فایل‌های تصویری
+MAX_IMAGE_BYTES = 10 * 1024 * 1024  # حداکثر ۱۰ مگابایت
 
 DEFAULT_SYSTEM_PROMPT = (
     f"تو دستیار هوش مصنوعی رسمی مجموعه «{BRAND_NAME}» ({BRAND_BIO}) هستی.\n\n"
@@ -88,7 +109,7 @@ def build_model_list(env_var: str, defaults: list[str]) -> list[str]:
     return models
 
 
-# --- پیکربندی ارائه‌دهندگان رایگان ---
+# --- پیکربندی ارائه‌دهندگان رایگان بر اساس مدل‌های زنده اکانت ---
 PROVIDERS = []
 
 gemini_key = clean_api_key("GEMINI_API_KEY")
@@ -101,13 +122,15 @@ if gemini_key:
             "client": AsyncOpenAI(
                 api_key=gemini_key,
                 base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-                timeout=30.0,
+                timeout=35.0,
                 max_retries=0,
             ),
             "models": build_model_list(
                 "GEMINI_MODEL",
                 [
-                    "gemini-3.8-flash",
+                    "gemini-3-flash-preview",
+                    "gemini-flash-latest",
+                    "gemini-2.5-flash",
                     "gemini-4-hydrogen",
                 ],
             ),
@@ -225,7 +248,11 @@ def split_text_smart(text: str, max_len: int = 3600) -> list[str]:
 
 
 async def safe_edit_or_send(message, raw_text: str, update: Update) -> None:
-    chunks = split_text_smart(raw_text, max_len=3600)
+    text = (raw_text or "").strip()
+    if not text:
+        text = "پاسخ معتبری دریافت نشد؛ لطفاً دوباره ارسال کنید."
+
+    chunks = split_text_smart(text, max_len=3600)
     for idx, chunk in enumerate(chunks):
         formatted = markdown_to_telegram_html(chunk)
         if idx == 0:
@@ -235,7 +262,12 @@ async def safe_edit_or_send(message, raw_text: str, update: Update) -> None:
                 try:
                     await message.edit_text(chunk)
                 except TelegramError:
-                    pass
+                    await update.message.reply_text(chunk)
+            except TelegramError:
+                try:
+                    await update.message.reply_text(formatted, parse_mode=ParseMode.HTML)
+                except TelegramError:
+                    await update.message.reply_text(chunk)
         else:
             try:
                 await update.message.reply_text(formatted, parse_mode=ParseMode.HTML)
@@ -274,7 +306,6 @@ async def extract_message_payload(update: Update) -> tuple[str | None, str | Non
         if img_obj is None:
             img_obj, mime_type = get_image_source(replied)
 
-    # دانلود تصویر در حافظه و تبدیل به Data URL برای ارسال به API
     image_data_url: str | None = None
     if img_obj:
         try:
@@ -286,7 +317,6 @@ async def extract_message_payload(update: Update) -> tuple[str | None, str | Non
         except Exception as exc:
             logger.warning("خطا در دانلود تصویر از تلگرام: %s", exc)
 
-    # ساخت پرامپت نهایی با در نظر گرفتن ریپلای، فوروارد و تصویر
     is_forwarded = getattr(msg, "forward_origin", None) is not None
 
     if replied:
@@ -312,7 +342,11 @@ async def extract_message_payload(update: Update) -> tuple[str | None, str | Non
             return None, None
     else:
         if current_text and image_data_url:
-            prefix = "پیام فورواردی همراه با تصویر و متن/کپشن زیر:" if is_forwarded else "تصویر همراه با متن/کپشن زیر:"
+            prefix = (
+                "پیام فورواردی همراه با تصویر و متن/کپشن زیر:"
+                if is_forwarded
+                else "تصویر همراه با متن/کپشن زیر:"
+            )
             prompt_text = f"{prefix}\n{current_text}"
         elif current_text:
             prompt_text = (
@@ -328,17 +362,32 @@ async def extract_message_payload(update: Update) -> tuple[str | None, str | Non
     return prompt_text, image_data_url
 
 
-async def call_model(client: AsyncOpenAI, model: str, messages: list[dict], status_message) -> str:
-    """دریافت زنده (Streaming) با بازگشت خودکار به حالت عادی در صورت ناسازگاری"""
-    collected = ""
-    last_edit = time.monotonic()
+def get_model_timeout(model: str, has_image: bool) -> float:
+    """تعیین سقف زمانی منطقی بر اساس نوع مدل و داشتن یا نداشتن تصویر"""
+    if "hydrogen" in model or "pro" in model:
+        return 35.0 if has_image else 25.0
+    return 20.0 if has_image else 15.0
 
-    try:
+
+async def call_model(
+    client: AsyncOpenAI,
+    model: str,
+    messages: list[dict],
+    status_message,
+    has_image: bool,
+) -> str:
+    """دریافت زنده با سقف زمانی قطعی و سوئیچ فوری روی Timeout یا خطاهای سرور"""
+    req_timeout = get_model_timeout(model, has_image)
+
+    async def _run_stream() -> str:
+        collected = ""
+        last_edit = time.monotonic()
         stream = await client.chat.completions.create(
             model=model,
             messages=messages,
             temperature=0.6,
             stream=True,
+            timeout=req_timeout,
         )
         async for chunk in stream:
             if not getattr(chunk, "choices", None):
@@ -361,25 +410,38 @@ async def call_model(client: AsyncOpenAI, model: str, messages: list[dict], stat
                     last_edit = now
                 except TelegramError:
                     pass
+        return collected
 
-        if collected.strip():
-            return collected
+    try:
+        stream_result = await asyncio.wait_for(_run_stream(), timeout=req_timeout + 5.0)
+        if stream_result.strip():
+            return stream_result
     except Exception as stream_exc:
         err_str = str(stream_exc)
-        if isinstance(stream_exc, NotFoundError) or any(
-            code in err_str for code in ("401", "403", "404", "429")
+        if isinstance(stream_exc, NON_RETRY_STREAM_ERRORS) or any(
+            code in err_str for code in ("401", "403", "404", "429", "500", "502", "503", "504")
         ):
             raise
         logger.info("استریم روی %s ناموفق بود (%s)؛ تلاش مجدد بدون استریم...", model, err_str[:120])
 
-    response = await client.chat.completions.create(
-        model=model,
-        messages=messages,
-        temperature=0.6,
-        stream=False,
+    # حالت پشتیبان بدون استریم (فقط برای ناسازگاری فرمت استریم، نه برای Timeout)
+    response = await asyncio.wait_for(
+        client.chat.completions.create(
+            model=model,
+            messages=messages,
+            temperature=0.6,
+            stream=False,
+            timeout=req_timeout,
+        ),
+        timeout=req_timeout + 5.0,
     )
-    if response.choices and response.choices[0].message and response.choices[0].message.content:
-        return response.choices[0].message.content
+    content = (
+        response.choices[0].message.content
+        if response.choices and response.choices[0].message
+        else ""
+    )
+    if content and content.strip():
+        return content
     raise RuntimeError("پاسخ خالی از سرور دریافت شد.")
 
 
@@ -399,13 +461,13 @@ async def generate_ai_reply(
     base_messages.extend(list(history))
 
     current_errors: list[str] = []
+    has_image = image_data_url is not None
 
     for provider in PROVIDERS:
-        # اگر پیام عکس دارد، فقط به سرویس‌های دارای قابلیت Vision ارسال شود
-        if image_data_url and not provider.get("supports_vision", False):
+        if has_image and not provider.get("supports_vision", False):
             continue
 
-        if image_data_url:
+        if has_image:
             user_message = {
                 "role": "user",
                 "content": [
@@ -424,15 +486,20 @@ async def generate_ai_reply(
 
             start_time = time.monotonic()
             try:
-                reply = await call_model(provider["client"], model, messages, status_message)
+                reply = await call_model(
+                    provider["client"],
+                    model,
+                    messages,
+                    status_message,
+                    has_image=has_image,
+                )
                 elapsed = time.monotonic() - start_time
 
-                # ذخیره نسخه سبک و متنی در حافظه برای جلوگیری از اشغال RAM و توکن
-                history_entry = f"[تصویر پیوست‌شده]\n{prompt_text}" if image_data_url else prompt_text
+                history_entry = f"[تصویر پیوست‌شده]\n{prompt_text}" if has_image else prompt_text
                 history.append({"role": "user", "content": history_entry})
                 history.append({"role": "assistant", "content": reply})
 
-                mode_tag = "Vision" if image_data_url else "Text"
+                mode_tag = "Vision" if has_image else "Text"
                 last_success_info = f"{provider['name']} ({model} - {mode_tag}) در {elapsed:.2f} ثانیه"
                 last_errors = current_errors
                 logger.info("پاسخ موفق از %s", last_success_info)
@@ -447,7 +514,7 @@ async def generate_ai_reply(
                 continue
 
     last_errors = current_errors
-    if image_data_url:
+    if has_image:
         return "الان امکان پردازش تصویر روی سرور فراهم نشد؛ لطفاً چند ثانیه دیگر دوباره امتحان کنید."
     return "الان سرورهای هوش مصنوعی شلوغ هستند؛ لطفاً چند ثانیه دیگر دوباره پیام بدهید."
 
@@ -483,21 +550,9 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         lines.append(line)
 
     provider_summary = "\n".join(lines) if lines else "هیچ سرویسی فعال نیست"
-
-    live_gemini_models = "استعلام نشد"
-    for p in PROVIDERS:
-        if p["name"] == "Google Gemini":
-            try:
-                res = await p["client"].models.list()
-                ids = [m.id.replace("models/", "") for m in res.data if "gemini" in m.id.lower()]
-                live_gemini_models = ", ".join(ids[:12]) if ids else "مدلی یافت نشد"
-            except Exception as exc:
-                live_gemini_models = f"خطا: {type(exc).__name__} - {str(exc)[:100]}"
-
     errors_text = "\n".join(f"• {e}" for e in last_errors[-6:]) if last_errors else "خطایی ثبت نشده است."
     msg = (
         f"<b>وضعیت سرویس‌ها و کلیدها:</b>\n{html.escape(provider_summary)}\n\n"
-        f"<b>مدل‌های زنده مجاز در اکانت Gemini شما:</b>\n<code>{html.escape(live_gemini_models)}</code>\n\n"
         f"<b>آخرین پاسخ موفق:</b>\n{html.escape(last_success_info)}\n\n"
         f"<b>آخرین خطاها:</b>\n<code>{html.escape(errors_text)}</code>"
     )
@@ -511,13 +566,25 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     user_id = update.effective_user.id
 
-    await context.bot.send_chat_action(
-        chat_id=update.effective_chat.id, action=ChatAction.TYPING
-    )
+    try:
+        await context.bot.send_chat_action(
+            chat_id=update.effective_chat.id, action=ChatAction.TYPING
+        )
+    except TelegramError:
+        pass
 
     status_message = await update.message.reply_text("⏳")
-    reply = await generate_ai_reply(user_id, prompt_text, image_data_url, status_message)
-    await safe_edit_or_send(status_message, reply, update)
+
+    try:
+        reply = await generate_ai_reply(user_id, prompt_text, image_data_url, status_message)
+        await safe_edit_or_send(status_message, reply, update)
+    except Exception as exc:
+        logger.exception("خطای پیش‌بینی‌نشده در پردازش پیام: %s", exc)
+        await safe_edit_or_send(
+            status_message,
+            "خطای موقتی در پردازش پیام رخ داد؛ لطفاً یک‌بار دیگر ارسال کنید.",
+            update,
+        )
 
 
 def main() -> None:
