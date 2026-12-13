@@ -1,4 +1,6 @@
+import base64
 import html
+import io
 import logging
 import os
 import re
@@ -6,7 +8,7 @@ import time
 from collections import defaultdict, deque
 
 from openai import AsyncOpenAI, NotFoundError
-from telegram import Update
+from telegram import Message, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
@@ -57,6 +59,7 @@ BRAND_BIO = clean_env(
 )
 MAX_HISTORY = int(clean_env("MAX_HISTORY", "10"))
 STREAM_EDIT_INTERVAL = 0.85
+MAX_IMAGE_BYTES = 10 * 1024 * 1024  # حداکثر ۱۰ مگابایت برای فایل‌های تصویری
 
 DEFAULT_SYSTEM_PROMPT = (
     f"تو دستیار هوش مصنوعی رسمی مجموعه «{BRAND_NAME}» ({BRAND_BIO}) هستی.\n\n"
@@ -65,11 +68,12 @@ DEFAULT_SYSTEM_PROMPT = (
     f"خودت را به عنوان «دستیار هوش مصنوعی {BRAND_NAME}» معرفی کن.\n"
     "2. تحت هیچ شرایطی نام هیچ شرکت، مدل یا سرویس‌دهنده دیگری (مثل Google، Gemini، OpenAI، ChatGPT، Meta، Groq، Llama یا OpenRouter) را نبر؛ حتی اگر کاربر اصرار کرد.\n"
     "3. هرگز درباره نام مدیر، اعضای تیم، مدرک تحصیلی، سابقه، آدرس، شماره تماس، وب‌سایت یا تعرفه‌های مجموعه چیزی از خودت نساز یا حدس نزن. فقط به اطلاعات داده‌شده اکتفا کن و اگر جزئیاتی در دسترس نبود، صادقانه بگو برای دریافت اطلاعات دقیق‌تر با تیم مجموعه در ارتباط باشند.\n\n"
-    "قوانین لحن و نگارش فارسی:\n"
-    "4. به فارسی روان، امروزی، صمیمی اما حرفه‌ای صحبت کن (مثل یک همکار یا مشاور واقعی، نه متن ترجمه‌شده).\n"
-    "5. از کلیشه‌های رباتی مثل «من اینجا هستم تا به سوالات شما پاسخ دهم»، «چطور می‌توانم امروز به شما کمک کنم؟» یا سلام‌های تکراری و طولانی پرهیز کن.\n"
-    "6. برای پیام‌های کوتاه (مثل سلام یا معرفی) پاسخ کوتاه، گرم و مفید (۲ تا ۳ خط) بده. برای سؤال‌های تخصصی، کامل و شفاف توضیح بده.\n"
-    "7. برای تأکید روی کلمات مهم از **کلمه** و برای فهرست‌ها از خط تیره (-) استفاده کن."
+    "قوانین پاسخ‌گویی و لحن فارسی:\n"
+    "4. تو یک هوش مصنوعی همه‌کاره هستی؛ به هر نوع سؤال، متن، پیام فورواردی یا تصویر ارسالی کاربر (چه عمومی و چه تخصصی) دقیق و مستقیم پاسخ بده.\n"
+    "5. به فارسی روان، امروزی، صمیمی اما حرفه‌ای صحبت کن (مثل یک همکار واقعی، نه متن ترجمه‌شده).\n"
+    "6. از کلیشه‌های رباتی مثل «من اینجا هستم تا به سوالات شما پاسخ دهم» یا «چطور می‌توانم امروز به شما کمک کنم؟» پرهیز کن.\n"
+    "7. برای پیام‌های کوتاه پاسخ کوتاه و مفید (۲ تا ۳ خط) و برای تحلیل‌ها و سؤالات تخصصی پاسخ کامل و شفاف بده.\n"
+    "8. برای تأکید روی کلمات مهم از **کلمه** و برای فهرست‌ها از خط تیره (-) استفاده کن."
 )
 
 SYSTEM_PROMPT = clean_env("SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT)
@@ -93,10 +97,11 @@ if gemini_key:
         {
             "name": "Google Gemini",
             "key_info": mask_key(gemini_key),
+            "supports_vision": True,
             "client": AsyncOpenAI(
                 api_key=gemini_key,
                 base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-                timeout=25.0,
+                timeout=30.0,
                 max_retries=0,
             ),
             "models": build_model_list(
@@ -115,6 +120,7 @@ if groq_key:
         {
             "name": "Groq",
             "key_info": mask_key(groq_key),
+            "supports_vision": False,
             "client": AsyncOpenAI(
                 api_key=groq_key,
                 base_url="https://api.groq.com/openai/v1",
@@ -138,6 +144,7 @@ if openrouter_key:
         {
             "name": "OpenRouter",
             "key_info": mask_key(openrouter_key),
+            "supports_vision": False,
             "client": AsyncOpenAI(
                 api_key=openrouter_key,
                 base_url="https://openrouter.ai/api/v1",
@@ -150,7 +157,7 @@ if openrouter_key:
     )
 
 user_histories: dict[int, deque] = defaultdict(lambda: deque(maxlen=MAX_HISTORY))
-disabled_models: set[tuple[str, str]] = set()  # کش مدل‌هایی که 404 داده‌اند تا دوباره وقت تلف نکنند
+disabled_models: set[tuple[str, str]] = set()
 last_errors: list[str] = []
 last_success_info: str = "هنوز پاسخ موفقی ثبت نشده است."
 
@@ -236,6 +243,91 @@ async def safe_edit_or_send(message, raw_text: str, update: Update) -> None:
                 await update.message.reply_text(chunk)
 
 
+def get_image_source(msg: Message | None):
+    """استخراج شیء تصویر (عکس عادی یا فایل تصویر) از پیام"""
+    if not msg:
+        return None, None
+    if msg.photo:
+        return msg.photo[-1], "image/jpeg"
+    if (
+        msg.document
+        and (msg.document.mime_type or "").startswith("image/")
+        and (msg.document.file_size or 0) <= MAX_IMAGE_BYTES
+    ):
+        return msg.document, msg.document.mime_type
+    return None, None
+
+
+async def extract_message_payload(update: Update) -> tuple[str | None, str | None]:
+    """استخراج یکپارچه متن، کپشن، تصویر و محتوای پیام ریپلای‌شده/فورواردی"""
+    msg = update.message
+    if not msg:
+        return None, None
+
+    current_text = (msg.text or msg.caption or "").strip()
+    img_obj, mime_type = get_image_source(msg)
+
+    replied = msg.reply_to_message
+    replied_text = ""
+    if replied:
+        replied_text = (replied.text or replied.caption or "").strip()
+        if img_obj is None:
+            img_obj, mime_type = get_image_source(replied)
+
+    # دانلود تصویر در حافظه و تبدیل به Data URL برای ارسال به API
+    image_data_url: str | None = None
+    if img_obj:
+        try:
+            tg_file = await img_obj.get_file()
+            buf = io.BytesIO()
+            await tg_file.download_to_memory(out=buf)
+            b64_img = base64.b64encode(buf.getvalue()).decode("utf-8")
+            image_data_url = f"data:{mime_type};base64,{b64_img}"
+        except Exception as exc:
+            logger.warning("خطا در دانلود تصویر از تلگرام: %s", exc)
+
+    # ساخت پرامپت نهایی با در نظر گرفتن ریپلای، فوروارد و تصویر
+    is_forwarded = getattr(msg, "forward_origin", None) is not None
+
+    if replied:
+        if replied_text and current_text:
+            prompt_text = (
+                f"متن/کپشن پیامی که کاربر به آن ریپلای کرده:\n«{replied_text}»\n\n"
+                f"درخواست کاربر:\n{current_text}"
+            )
+        elif current_text and image_data_url:
+            prompt_text = (
+                f"کاربر به تصویر پیوست‌شده ریپلای کرده و نوشته:\n{current_text}"
+            )
+        elif replied_text and image_data_url:
+            prompt_text = (
+                f"متن/کپشن پیام قبلی:\n«{replied_text}»\n\n"
+                "لطفاً تصویر جدید ارسالی را با توجه به آن بررسی کن."
+            )
+        elif current_text:
+            prompt_text = current_text
+        elif image_data_url:
+            prompt_text = "لطفاً این تصویر را بررسی و تحلیل کن."
+        else:
+            return None, None
+    else:
+        if current_text and image_data_url:
+            prefix = "پیام فورواردی همراه با تصویر و متن/کپشن زیر:" if is_forwarded else "تصویر همراه با متن/کپشن زیر:"
+            prompt_text = f"{prefix}\n{current_text}"
+        elif current_text:
+            prompt_text = (
+                f"کاربر این پیام را فوروارد کرده است (آن را بررسی، تحلیل یا پاسخ بده):\n{current_text}"
+                if is_forwarded
+                else current_text
+            )
+        elif image_data_url:
+            prompt_text = "لطفاً این تصویر را بررسی و تحلیل کن."
+        else:
+            return None, None
+
+    return prompt_text, image_data_url
+
+
 async def call_model(client: AsyncOpenAI, model: str, messages: list[dict], status_message) -> str:
     """دریافت زنده (Streaming) با بازگشت خودکار به حالت عادی در صورت ناسازگاری"""
     collected = ""
@@ -291,20 +383,41 @@ async def call_model(client: AsyncOpenAI, model: str, messages: list[dict], stat
     raise RuntimeError("پاسخ خالی از سرور دریافت شد.")
 
 
-async def generate_ai_reply(user_id: int, user_text: str, status_message) -> str:
+async def generate_ai_reply(
+    user_id: int,
+    prompt_text: str,
+    image_data_url: str | None,
+    status_message,
+) -> str:
     global last_errors, last_success_info
 
     if not PROVIDERS:
         return "⚠️ هیچ کلید API هوش مصنوعی در تنظیمات سرور تعریف نشده است."
 
     history = user_histories[user_id]
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-    messages.extend(list(history))
-    messages.append({"role": "user", "content": user_text})
+    base_messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    base_messages.extend(list(history))
 
     current_errors: list[str] = []
 
     for provider in PROVIDERS:
+        # اگر پیام عکس دارد، فقط به سرویس‌های دارای قابلیت Vision ارسال شود
+        if image_data_url and not provider.get("supports_vision", False):
+            continue
+
+        if image_data_url:
+            user_message = {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt_text},
+                    {"type": "image_url", "image_url": {"url": image_data_url}},
+                ],
+            }
+        else:
+            user_message = {"role": "user", "content": prompt_text}
+
+        messages = base_messages + [user_message]
+
         for model in provider["models"]:
             if (provider["name"], model) in disabled_models:
                 continue
@@ -314,10 +427,13 @@ async def generate_ai_reply(user_id: int, user_text: str, status_message) -> str
                 reply = await call_model(provider["client"], model, messages, status_message)
                 elapsed = time.monotonic() - start_time
 
-                history.append({"role": "user", "content": user_text})
+                # ذخیره نسخه سبک و متنی در حافظه برای جلوگیری از اشغال RAM و توکن
+                history_entry = f"[تصویر پیوست‌شده]\n{prompt_text}" if image_data_url else prompt_text
+                history.append({"role": "user", "content": history_entry})
                 history.append({"role": "assistant", "content": reply})
 
-                last_success_info = f"{provider['name']} ({model}) در {elapsed:.2f} ثانیه"
+                mode_tag = "Vision" if image_data_url else "Text"
+                last_success_info = f"{provider['name']} ({model} - {mode_tag}) در {elapsed:.2f} ثانیه"
                 last_errors = current_errors
                 logger.info("پاسخ موفق از %s", last_success_info)
                 return reply
@@ -331,6 +447,8 @@ async def generate_ai_reply(user_id: int, user_text: str, status_message) -> str
                 continue
 
     last_errors = current_errors
+    if image_data_url:
+        return "الان امکان پردازش تصویر روی سرور فراهم نشد؛ لطفاً چند ثانیه دیگر دوباره امتحان کنید."
     return "الان سرورهای هوش مصنوعی شلوغ هستند؛ لطفاً چند ثانیه دیگر دوباره پیام بدهید."
 
 
@@ -340,7 +458,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     welcome_text = (
         f"سلام! 👋\n"
         f"من دستیار هوش مصنوعی <b>{html.escape(BRAND_NAME)}</b> هستم.\n\n"
-        "هر سؤالی داری یا ایده‌ای می‌خوای، همین‌جا بپرس تا سریع کمکت کنم.\n"
+        "هر سؤال متنی، پیام فورواردی یا عکسی داری بفرست تا سریع بررسی و راهنماییت کنم.\n"
         "برای شروع گفت‌وگوی تازه از /reset استفاده کن."
     )
     await update.message.reply_text(welcome_text, parse_mode=ParseMode.HTML)
@@ -358,14 +476,14 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     for p in PROVIDERS:
         active = [m for m in p["models"] if (p["name"], m) not in disabled_models]
         skipped = [m for m in p["models"] if (p["name"], m) in disabled_models]
-        line = f"• {p['name']} [{p['key_info']}]:\n  فعال: {', '.join(active) or 'ندارد'}"
+        vision_flag = "Vision ✅" if p.get("supports_vision") else "فقط متن"
+        line = f"• {p['name']} ({vision_flag}) [{p['key_info']}]:\n  فعال: {', '.join(active) or 'ندارد'}"
         if skipped:
             line += f"\n  حذف‌شده (404): {', '.join(skipped)}"
         lines.append(line)
 
     provider_summary = "\n".join(lines) if lines else "هیچ سرویسی فعال نیست"
 
-    # استعلام زنده لیست مدل‌های مجاز از Google Gemini برای اطمینان کامل
     live_gemini_models = "استعلام نشد"
     for p in PROVIDERS:
         if p["name"] == "Google Gemini":
@@ -387,18 +505,18 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.message.text:
+    prompt_text, image_data_url = await extract_message_payload(update)
+    if not prompt_text:
         return
 
     user_id = update.effective_user.id
-    user_text = update.message.text.strip()
 
     await context.bot.send_chat_action(
         chat_id=update.effective_chat.id, action=ChatAction.TYPING
     )
 
     status_message = await update.message.reply_text("⏳")
-    reply = await generate_ai_reply(user_id, user_text, status_message)
+    reply = await generate_ai_reply(user_id, prompt_text, image_data_url, status_message)
     await safe_edit_or_send(status_message, reply, update)
 
 
@@ -417,7 +535,12 @@ def main() -> None:
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("reset", reset_command))
     app.add_handler(CommandHandler("debug", debug_command))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+
+    supported_filters = (
+        (filters.TEXT | filters.PHOTO | filters.CAPTION | filters.Document.IMAGE)
+        & ~filters.COMMAND
+    )
+    app.add_handler(MessageHandler(supported_filters, handle_message))
 
     logger.info(
         "ربات %s با %d ارائه‌دهنده فعال (%s) اجرا شد.",
