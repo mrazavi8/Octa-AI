@@ -5,7 +5,7 @@ import re
 import time
 from collections import defaultdict, deque
 
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, NotFoundError
 from telegram import Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, TelegramError
@@ -25,8 +25,27 @@ logger = logging.getLogger(__name__)
 
 
 def clean_env(name: str, default: str = "") -> str:
-    """خواندن متغیر محیطی و حذف فاصله‌ها یا خطوط اضافه احتمالی هنگام کپی با موبایل"""
-    return os.getenv(name, default).strip()
+    """خواندن متغیر محیطی و حذف فاصله‌ها یا کوتیشن‌های اضافه احتمالی"""
+    val = os.getenv(name, default).strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        val = val[1:-1].strip()
+    return val
+
+
+def clean_api_key(name: str) -> str:
+    """پاک‌سازی کلید API از فاصله، کوتیشن یا پیشوند Bearer"""
+    val = clean_env(name)
+    if val.lower().startswith("bearer "):
+        val = val[7:].strip()
+    return val
+
+
+def mask_key(key: str) -> str:
+    """نمایش امن ۴ کاراکتر اول و طول کلید برای عیب‌یابی بدون لو رفتن کلید"""
+    if not key:
+        return "تعریف نشده"
+    prefix = key[:4] if len(key) >= 4 else key
+    return f"{prefix}... ({len(key)} کاراکتر)"
 
 
 # --- تنظیمات خوانده‌شده از Variables در Railway ---
@@ -65,36 +84,39 @@ def build_model_list(env_var: str, defaults: list[str]) -> list[str]:
     return models
 
 
-# --- پیکربندی چندمدلی ارائه‌دهندگان رایگان ---
+# --- پیکربندی ارائه‌دهندگان رایگان ---
 PROVIDERS = []
 
-if clean_env("GEMINI_API_KEY"):
+gemini_key = clean_api_key("GEMINI_API_KEY")
+if gemini_key:
     PROVIDERS.append(
         {
             "name": "Google Gemini",
+            "key_info": mask_key(gemini_key),
             "client": AsyncOpenAI(
-                api_key=clean_env("GEMINI_API_KEY"),
+                api_key=gemini_key,
                 base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-                timeout=20.0,
+                timeout=25.0,
                 max_retries=0,
             ),
             "models": build_model_list(
                 "GEMINI_MODEL",
                 [
-                    "gemini-2.5-flash",
-                    "gemini-2.5-flash-lite",
-                    "gemini-2.0-flash",
+                    "gemini-3.8-flash",
+                    "gemini-4-hydrogen",
                 ],
             ),
         }
     )
 
-if clean_env("GROQ_API_KEY"):
+groq_key = clean_api_key("GROQ_API_KEY")
+if groq_key:
     PROVIDERS.append(
         {
             "name": "Groq",
+            "key_info": mask_key(groq_key),
             "client": AsyncOpenAI(
-                api_key=clean_env("GROQ_API_KEY"),
+                api_key=groq_key,
                 base_url="https://api.groq.com/openai/v1",
                 timeout=15.0,
                 max_retries=0,
@@ -110,14 +132,16 @@ if clean_env("GROQ_API_KEY"):
         }
     )
 
-if clean_env("OPENROUTER_API_KEY"):
+openrouter_key = clean_api_key("OPENROUTER_API_KEY")
+if openrouter_key:
     PROVIDERS.append(
         {
             "name": "OpenRouter",
+            "key_info": mask_key(openrouter_key),
             "client": AsyncOpenAI(
-                api_key=clean_env("OPENROUTER_API_KEY"),
+                api_key=openrouter_key,
                 base_url="https://openrouter.ai/api/v1",
-                default_headers={"X-Title": BRAND_NAME},
+                default_headers={"X-Title": "Octa Studio AI"},
                 timeout=20.0,
                 max_retries=0,
             ),
@@ -126,12 +150,13 @@ if clean_env("OPENROUTER_API_KEY"):
     )
 
 user_histories: dict[int, deque] = defaultdict(lambda: deque(maxlen=MAX_HISTORY))
+disabled_models: set[tuple[str, str]] = set()  # کش مدل‌هایی که 404 داده‌اند تا دوباره وقت تلف نکنند
 last_errors: list[str] = []
 last_success_info: str = "هنوز پاسخ موفقی ثبت نشده است."
 
 
 def markdown_to_telegram_html(text: str) -> str:
-    """تبدیل ایمن Markdown به HTML تلگرام"""
+    """تبدیل ایمن Markdown به HTML استاندارد تلگرام"""
     code_blocks: list[str] = []
     inline_codes: list[str] = []
 
@@ -156,6 +181,7 @@ def markdown_to_telegram_html(text: str) -> str:
     text = html.escape(text)
     text = re.sub(r"(?m)^#{1,6}\s+(.+)$", r"<b>\1</b>", text)
     text = re.sub(r"(?m)^[ \t]*[-*]\s+", "• ", text)
+    text = re.sub(r"\*\*\*(.+?)\*\*\*", r"<b><i>\1</i></b>", text, flags=re.DOTALL)
     text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text, flags=re.DOTALL)
     text = re.sub(r"__(.+?)__", r"<b>\1</b>", text, flags=re.DOTALL)
     text = re.sub(r"(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)", r"<i>\1</i>", text)
@@ -211,9 +237,9 @@ async def safe_edit_or_send(message, raw_text: str, update: Update) -> None:
 
 
 async def call_model(client: AsyncOpenAI, model: str, messages: list[dict], status_message) -> str:
-    """تلاش اول با استریم؛ در صورت ناسازگاری یا خروجی خالی، تلاش فوری به صورت عادی"""
+    """دریافت زنده (Streaming) با بازگشت خودکار به حالت عادی در صورت ناسازگاری"""
     collected = ""
-    last_edit = 0.0
+    last_edit = time.monotonic()
 
     try:
         stream = await client.chat.completions.create(
@@ -232,7 +258,11 @@ async def call_model(client: AsyncOpenAI, model: str, messages: list[dict], stat
 
             collected += delta
             now = time.monotonic()
-            if now - last_edit >= STREAM_EDIT_INTERVAL and len(collected) < 3900:
+            if (
+                len(collected) >= 12
+                and now - last_edit >= STREAM_EDIT_INTERVAL
+                and len(collected) < 3900
+            ):
                 preview = collected.replace("**", "") + " ▌"
                 try:
                     await status_message.edit_text(preview)
@@ -243,13 +273,13 @@ async def call_model(client: AsyncOpenAI, model: str, messages: list[dict], stat
         if collected.strip():
             return collected
     except Exception as stream_exc:
-        # اگر خطای احراز هویت (401/403)، نبود مدل (404) یا سقف مصرف (429) باشد، دیگر حالت غیر استریم را تست نکن
         err_str = str(stream_exc)
-        if any(code in err_str for code in ("401", "403", "404", "429")):
+        if isinstance(stream_exc, NotFoundError) or any(
+            code in err_str for code in ("401", "403", "404", "429")
+        ):
             raise
         logger.info("استریم روی %s ناموفق بود (%s)؛ تلاش مجدد بدون استریم...", model, err_str[:120])
 
-    # حالت پشتیبان بدون استریم (Non-Stream)
     response = await client.chat.completions.create(
         model=model,
         messages=messages,
@@ -276,6 +306,9 @@ async def generate_ai_reply(user_id: int, user_text: str, status_message) -> str
 
     for provider in PROVIDERS:
         for model in provider["models"]:
+            if (provider["name"], model) in disabled_models:
+                continue
+
             start_time = time.monotonic()
             try:
                 reply = await call_model(provider["client"], model, messages, status_message)
@@ -290,6 +323,8 @@ async def generate_ai_reply(user_id: int, user_text: str, status_message) -> str
                 return reply
 
             except Exception as exc:
+                if isinstance(exc, NotFoundError) or "404" in str(exc):
+                    disabled_models.add((provider["name"], model))
                 short_err = f"{provider['name']} [{model}]: {type(exc).__name__} - {str(exc)[:180]}"
                 current_errors.append(short_err)
                 logger.warning("خطا در %s", short_err)
@@ -318,15 +353,33 @@ async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """نمایش وضعیت سرویس‌ها و آخرین خطای دریافتی برای عیب‌یابی سریع"""
-    provider_summary = (
-        "\n".join(f"• {p['name']}: {', '.join(p['models'])}" for p in PROVIDERS)
-        if PROVIDERS
-        else "هیچ سرویسی فعال نیست"
-    )
+    """نمایش وضعیت کلیدها، آخرین خطاها و لیست زنده مدل‌های مجاز"""
+    lines = []
+    for p in PROVIDERS:
+        active = [m for m in p["models"] if (p["name"], m) not in disabled_models]
+        skipped = [m for m in p["models"] if (p["name"], m) in disabled_models]
+        line = f"• {p['name']} [{p['key_info']}]:\n  فعال: {', '.join(active) or 'ندارد'}"
+        if skipped:
+            line += f"\n  حذف‌شده (404): {', '.join(skipped)}"
+        lines.append(line)
+
+    provider_summary = "\n".join(lines) if lines else "هیچ سرویسی فعال نیست"
+
+    # استعلام زنده لیست مدل‌های مجاز از Google Gemini برای اطمینان کامل
+    live_gemini_models = "استعلام نشد"
+    for p in PROVIDERS:
+        if p["name"] == "Google Gemini":
+            try:
+                res = await p["client"].models.list()
+                ids = [m.id.replace("models/", "") for m in res.data if "gemini" in m.id.lower()]
+                live_gemini_models = ", ".join(ids[:12]) if ids else "مدلی یافت نشد"
+            except Exception as exc:
+                live_gemini_models = f"خطا: {type(exc).__name__} - {str(exc)[:100]}"
+
     errors_text = "\n".join(f"• {e}" for e in last_errors[-6:]) if last_errors else "خطایی ثبت نشده است."
     msg = (
-        f"<b>وضعیت سرویس‌های فعال:</b>\n{html.escape(provider_summary)}\n\n"
+        f"<b>وضعیت سرویس‌ها و کلیدها:</b>\n{html.escape(provider_summary)}\n\n"
+        f"<b>مدل‌های زنده مجاز در اکانت Gemini شما:</b>\n<code>{html.escape(live_gemini_models)}</code>\n\n"
         f"<b>آخرین پاسخ موفق:</b>\n{html.escape(last_success_info)}\n\n"
         f"<b>آخرین خطاها:</b>\n<code>{html.escape(errors_text)}</code>"
     )
