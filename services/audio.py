@@ -10,7 +10,6 @@ from google.genai import types
 from config import (
     GEMINI_API_KEY,
     GEMINI_AUDIO_MODEL,
-    GEMINI_TTS_MODEL,
     GROQ_STT_MODEL,
     groq_client,
 )
@@ -122,15 +121,15 @@ async def _convert_to_telegram_ogg(
 
 
 async def _tts_with_gemini(text: str, gender: str) -> tuple[bytes, bool, str]:
-    """تولید ویس با Gemini TTS"""
+    """تولید ویس باکیفیت و لحن طبیعی با Gemini 2.5 Flash Audio"""
     if not _genai_client:
         raise RuntimeError("کلید Gemini تعریف نشده است.")
 
     voice_name = "Kore" if gender == "female" else "Puck"
     response = await asyncio.wait_for(
         _genai_client.aio.models.generate_content(
-            model=GEMINI_TTS_MODEL,
-            contents=f"متن زیر را با لحن طبیعی و روان فارسی بخوان:\n{text}",
+            model="gemini-2.5-flash",
+            contents=f"متن زیر را با لحنی بسیار طبیعی، زنده، گرم و کاملاً محاوره‌ای صمیمی به زبان فارسی بخوان:\n{text}",
             config=types.GenerateContentConfig(
                 response_modalities=["AUDIO"],
                 speech_config=types.SpeechConfig(
@@ -154,7 +153,7 @@ async def _tts_with_gemini(text: str, gender: str) -> tuple[bytes, bool, str]:
 
 
 async def _tts_with_edge(text: str, gender: str) -> bytes:
-    """تولید ویس بسیار طبیعی فارسی با edge-tts مایکروسافت"""
+    """تولید ویس فارسی با edge-tts"""
     voice = "fa-IR-FaridNeural" if gender == "male" else "fa-IR-DilaraNeural"
     communicate = edge_tts.Communicate(text=text, voice=voice)
     chunks = bytearray()
@@ -169,29 +168,19 @@ async def _tts_with_edge(text: str, gender: str) -> bytes:
 async def generate_persian_voice(
     text: str,
     gender: str = "female",
-    prefer_gemini: bool = False,  # Edge-TTS به صورت پیش‌فرض برای طبیعی بودن کامل صدای فارسی
+    prefer_gemini: bool = True,
 ) -> tuple[bytes, str]:
-    """تولید فایل .ogg آماده ارسال به تلگرام با صدای طبیعی مایکروسافت"""
+    """تولید فایل .ogg با اولویت Gemini 2.5 Flash و جایگزین edge-tts"""
     clean_text = text.replace("**", "").replace("###", "").replace("`", "").strip()[:2000]
 
-    # استفاده از صدای طبیعی مایکروسافت به عنوان پیش‌فرض اول
-    if not prefer_gemini:
-        try:
-            mp3_bytes = await _tts_with_edge(clean_text, gender)
-            ogg_bytes = await _convert_to_telegram_ogg(mp3_bytes, input_ext=".mp3", is_raw_pcm=False)
-            return ogg_bytes, "Edge-TTS (طبیعی)"
-        except Exception as exc:
-            logger.warning("Edge-TTS ناموفق بود (%s)؛ تلاش با Gemini...", str(exc)[:150])
-
-    if _genai_client and GEMINI_TTS_MODEL:
+    if prefer_gemini and _genai_client:
         try:
             raw_audio, is_pcm, ext = await _tts_with_gemini(clean_text, gender)
             ogg_bytes = await _convert_to_telegram_ogg(raw_audio, input_ext=ext, is_raw_pcm=is_pcm)
             return ogg_bytes, "Gemini TTS"
         except Exception as exc:
-            logger.warning("Gemini TTS نیز ناموفق بود: %s", exc)
+            logger.warning("Gemini TTS ناموفق بود (%s)؛ سوییچ به edge-tts...", str(exc)[:150])
 
-    # تلاش مجدد با Edge-TTS در صورت نیاز
     mp3_bytes = await _tts_with_edge(clean_text, gender)
     ogg_bytes = await _convert_to_telegram_ogg(mp3_bytes, input_ext=".mp3", is_raw_pcm=False)
     return ogg_bytes, "Edge-TTS"
