@@ -24,14 +24,35 @@ logger = logging.getLogger(__name__)
 
 
 async def enhance_prompt_to_english(user_prompt: str, is_edit: bool = False) -> str:
-    """ترجمه و ارتقای پرامپت فارسی به انگلیسی توسط Groq"""
+    """ترجمه و ارتقای دقیق و کنترل‌شده پرامپت فارسی به انگلیسی برای عکاسی محصول"""
     if not groq_client:
         return user_prompt
 
+    lower_p = user_prompt.lower()
+    subject_lock = ""
+
+    # قفل کردن موضوع برای جلوگیری از انحراف مدل به سمت مناظر یا متن‌های عجیب
+    if any(k in lower_p for k in ["کفش", "کتونی", "کتانی", "پاافزار", "shoe", "sneaker", "footwear"]):
+        subject_lock = (
+            "CRITICAL REQUIREMENT: This is a footwear/shoe product. The image MUST depict physical shoes, "
+            "sneakers, or footwear as the prominent central subject in a professional commercial studio photography shot. "
+            "DO NOT generate landscapes, scenery, text, mountains, or anything other than a pair of shoes/sneakers. "
+            "Treat 'کفش شهپر' as 'Shahpar brand comfortable casual sneakers/shoes, Iranian footwear'."
+        )
+    elif any(k in lower_p for k in ["ماشین", "خودرو", "اتومبیل", "car", "vehicle"]):
+        subject_lock = "CRITICAL REQUIREMENT: This is a car/vehicle. The image MUST prominently feature a real automobile/car. Do NOT generate landscapes without the vehicle."
+    elif any(k in lower_p for k in ["لباس", "تیشرت", "پیراهن", "clothing", "shirt", "apparel"]):
+        subject_lock = "CRITICAL REQUIREMENT: This is apparel/clothing. The image MUST prominently show clothing/attire."
+
     sys_msg = (
-        "Rewrite this image-editing instruction into a concise, precise English prompt for FLUX image editing. Return ONLY the English prompt."
-        if is_edit
-        else "Translate and expand this request into a rich, high-quality English prompt for FLUX image generation (lighting, style, composition). Return ONLY the English prompt."
+        "You are an expert prompt translator and prompt engineer for FLUX image generation.\n"
+        "Translate the user's Persian request into a detailed, high-quality, photorealistic English prompt.\n\n"
+        "STRICT INSTRUCTIONS:\n"
+        "1. Strictly preserve the requested subject. Never hallucinate mountains, fantasy cities, or outdoor landscapes unless explicitly requested.\n"
+        "2. For commercial products (like shoes, sneakers, objects), generate a clean, professional studio product photograph with realistic textures, materials, cinematic lighting, and sharp focus.\n"
+        "3. NEVER add random written text, typography, labels, or watermarks.\n"
+        f"{subject_lock}\n\n"
+        "Return ONLY the English prompt. No conversation, no quotes."
     )
 
     try:
@@ -49,12 +70,11 @@ async def enhance_prompt_to_english(user_prompt: str, is_edit: bool = False) -> 
         enhanced = (resp.choices[0].message.content or "").strip().strip('"')
         return enhanced or user_prompt
     except Exception as exc:
-        logger.warning("خطا در بهبود پرامپت (%s)؛ استفاده از متن اصلی.", exc)
+        logger.warning("خطا در بهبود پرامپت: %s", exc)
         return user_prompt
 
 
 def _parse_cf_image(resp: httpx.Response) -> bytes:
-    """استخراج بایت‌های عکس از پاسخ Cloudflare"""
     ctype = resp.headers.get("content-type", "").lower()
     if ctype.startswith("image/"):
         return resp.content
@@ -67,7 +87,6 @@ def _parse_cf_image(resp: httpx.Response) -> bytes:
 
 
 def _prepare_png(raw_bytes: bytes, max_side: int = 1024) -> bytes:
-    """آماده‌سازی تصویر به فرمت PNG با ابعاد بهینه"""
     img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
     img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
     out = io.BytesIO()
@@ -113,7 +132,7 @@ async def generate_image(user_prompt: str) -> tuple[bytes, str, str]:
             errors.append(f"Blaze: {exc}")
             logger.error("خطا در پشتیبان BlazeAPI: %s", exc)
 
-    detail = " | ".join(errors) if errors else "هیچ سرویس عکسی فعال نیست."
+    detail = " | ".join(errors) if errors else "سرویس‌های عکاسی غیرفعال هستند."
     raise RuntimeError(f"تولید تصویر ناموفق بود ({detail[:180]})")
 
 
@@ -165,55 +184,4 @@ async def edit_image(user_prompt: str, source_images: list[bytes]) -> tuple[byte
             errors.append(f"Blaze: {exc}")
             logger.error("خطا در ادیت عکس BlazeAPI: %s", exc)
 
-    detail = " | ".join(errors) if errors else "هیچ سرویس ادیت عکسی فعال نیست."
-    raise RuntimeError(f"ویرایش تصویر ناموفق بود ({detail[:180]})")
-
-
-def _sync_generate_music_hf(prompt_tags: str, lyrics: str, duration: float = 30.0) -> bytes:
-    """اجرای کلاینت Gradio برای ACE-Step روی Hugging Face Space"""
-    if not HF_TOKEN:
-        raise RuntimeError("متغیر HF_TOKEN تنظیم نشده است.")
-
-    client = Client(HF_MUSIC_SPACE, hf_token=HF_TOKEN)
-    result = client.predict(
-        audio_duration=duration,
-        prompt=prompt_tags,
-        lyrics=lyrics or "[instrumental]",
-        infer_step=27,
-        guidance_scale=15.0,
-        scheduler_type="euler",
-        cfg_type="apg",
-        omega_scale=10.0,
-        api_name="/__call__",
-    )
-
-    audio_path = result[0] if isinstance(result, (list, tuple)) else result
-    if isinstance(audio_path, dict):
-        audio_path = audio_path.get("path") or audio_path.get("url")
-
-    if not audio_path or not os.path.exists(audio_path):
-        raise RuntimeError("فایل صوتی از Hugging Face دریافت نشد.")
-
-    try:
-        with open(audio_path, "rb") as f:
-            return f.read()
-    finally:
-        try:
-            os.remove(audio_path)
-        except OSError:
-            pass
-
-
-async def generate_music(user_prompt: str, style_tags: str = "", lyrics: str = "") -> tuple[bytes, str]:
-    """تولید موزیک بدون مسدود کردن Event Loop"""
-    if not style_tags:
-        style_tags = await enhance_prompt_to_english(
-            f"Create comma-separated English music genre, mood, tempo, and instrument tags for: {user_prompt}"
-        )
-    audio_bytes = await asyncio.wait_for(
-        asyncio.to_thread(_sync_generate_music_hf, style_tags, lyrics, 30.0),
-        timeout=180.0,
-    )
-    return audio_bytes, style_tags
-
-# END_OF_MEDIA_FILE
+    detail = " | ".join(errors) if errors else "سرویس‌های ویر
