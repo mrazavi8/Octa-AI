@@ -120,16 +120,19 @@ async def _convert_to_telegram_ogg(
                     pass
 
 
-async def _tts_with_gemini(text: str, gender: str) -> tuple[bytes, bool, str]:
-    """تولید ویس باکیفیت و لحن طبیعی با Gemini 2.5 Flash Audio"""
+async def _tts_with_gemini_model(model_name: str, text: str, gender: str) -> tuple[bytes, bool, str]:
     if not _genai_client:
         raise RuntimeError("کلید Gemini تعریف نشده است.")
 
     voice_name = "Kore" if gender == "female" else "Puck"
     response = await asyncio.wait_for(
         _genai_client.aio.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=f"متن زیر را با لحنی بسیار طبیعی، زنده، گرم و کاملاً محاوره‌ای صمیمی به زبان فارسی بخوان:\n{text}",
+            model=model_name,
+            contents=(
+                "متن زیر را با لحنی کاملاً زنده، گرم، پرانرژی، صمیمی، غیررباتیک و کاملاً انسانی به زبان فارسی بخوان. "
+                "لحن گوینده دستیار صمیمی و محاوره‌ای باشد، با مکث‌های طبیعی:\n\n"
+                f"{text}"
+            ),
             config=types.GenerateContentConfig(
                 response_modalities=["AUDIO"],
                 speech_config=types.SpeechConfig(
@@ -139,48 +142,14 @@ async def _tts_with_gemini(text: str, gender: str) -> tuple[bytes, bool, str]:
                 ),
             ),
         ),
-        timeout=35.0,
+        timeout=30.0,
     )
 
     for part in response.candidates[0].content.parts:
         if getattr(part, "inline_data", None) and part.inline_data.data:
             mime = (part.inline_data.mime_type or "").lower()
             is_pcm = "pcm" in mime or "l16" in mime
-            ext = ".pcm" if is_pcm else ".wav"
+            ext = ".pcm" if is_pcm else (".wav" if "wav" in mime else ".mp3")
             return part.inline_data.data, is_pcm, ext
 
-    raise RuntimeError("داده صوتی از Gemini TTS دریافت نشد.")
-
-
-async def _tts_with_edge(text: str, gender: str) -> bytes:
-    """تولید ویس فارسی با edge-tts"""
-    voice = "fa-IR-FaridNeural" if gender == "male" else "fa-IR-DilaraNeural"
-    communicate = edge_tts.Communicate(text=text, voice=voice)
-    chunks = bytearray()
-    async for chunk in communicate.stream():
-        if chunk["type"] == "audio":
-            chunks.extend(chunk["data"])
-    if not chunks:
-        raise RuntimeError("خروجی edge-tts خالی بود.")
-    return bytes(chunks)
-
-
-async def generate_persian_voice(
-    text: str,
-    gender: str = "female",
-    prefer_gemini: bool = True,
-) -> tuple[bytes, str]:
-    """تولید فایل .ogg با اولویت Gemini 2.5 Flash و جایگزین edge-tts"""
-    clean_text = text.replace("**", "").replace("###", "").replace("`", "").strip()[:2000]
-
-    if prefer_gemini and _genai_client:
-        try:
-            raw_audio, is_pcm, ext = await _tts_with_gemini(clean_text, gender)
-            ogg_bytes = await _convert_to_telegram_ogg(raw_audio, input_ext=ext, is_raw_pcm=is_pcm)
-            return ogg_bytes, "Gemini TTS"
-        except Exception as exc:
-            logger.warning("Gemini TTS ناموفق بود (%s)؛ سوییچ به edge-tts...", str(exc)[:150])
-
-    mp3_bytes = await _tts_with_edge(clean_text, gender)
-    ogg_bytes = await _convert_to_telegram_ogg(mp3_bytes, input_ext=".mp3", is_raw_pcm=False)
-    return ogg_bytes, "Edge-TTS"
+    raise RuntimeError("داده صوتی دریافت نشد.")
