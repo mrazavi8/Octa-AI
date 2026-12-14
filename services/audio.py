@@ -2,6 +2,7 @@ import asyncio
 import io
 import logging
 import os
+import re
 import tempfile
 import edge_tts
 from google import genai
@@ -10,146 +11,154 @@ from google.genai import types
 from config import (
     GEMINI_API_KEY,
     GEMINI_AUDIO_MODEL,
+    GEMINI_TTS_MODEL,
     GROQ_STT_MODEL,
     groq_client,
 )
 
 logger = logging.getLogger(__name__)
-
-_genai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+_genai = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 
 async def transcribe_voice(
-    audio_bytes: bytes,
-    filename: str = "voice.ogg",
-    mime_type: str = "audio/ogg",
+    audio_bytes: bytes, filename: str = "voice.ogg", mime_type: str = "audio/ogg"
 ) -> str:
-    """تبدیل ویس به متن: مسیر اصلی Groq Whisper، پشتیبان Gemini Native Audio"""
     if groq_client:
         try:
             buf = io.BytesIO(audio_bytes)
             buf.name = filename
-            transcript = await asyncio.wait_for(
+            res = await asyncio.wait_for(
                 groq_client.audio.transcriptions.create(
-                    model=GROQ_STT_MODEL,
-                    file=buf,
-                    response_format="text",
+                    model=GROQ_STT_MODEL, file=buf, response_format="text"
                 ),
                 timeout=25.0,
             )
-            text = (
-                transcript
-                if isinstance(transcript, str)
-                else getattr(transcript, "text", "")
-            ).strip()
-            if text:
-                logger.info("STT موفق از طریق Groq Whisper")
-                return text
+            txt = (res if isinstance(res, str) else getattr(res, "text", "")).strip()
+            if txt:
+                return txt
         except Exception as exc:
-            logger.warning("خطا در Groq STT (%s)؛ سوییچ به Gemini Native Audio...", exc)
+            logger.warning("Groq STT failed: %s", exc)
 
-    if _genai_client:
+    if _genai:
         try:
-            response = await asyncio.wait_for(
-                _genai_client.aio.models.generate_content(
+            res = await asyncio.wait_for(
+                _genai.aio.models.generate_content(
                     model=GEMINI_AUDIO_MODEL,
                     contents=[
-                        "متن دقیق صحبت‌های داخل این فایل صوتی را بدون هیچ توضیح اضافه‌ای پیاده‌سازی (Transcribe) کن.",
+                        "متن دقیق این ویس را بدون هیچ توضیح اضافه‌ای پیاده‌سازی کن.",
                         types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
                     ],
                 ),
                 timeout=35.0,
             )
-            if response.text and response.text.strip():
-                logger.info("STT موفق از طریق Gemini Native Audio")
-                return response.text.strip()
+            if res.text and res.text.strip():
+                return res.text.strip()
         except Exception as exc:
-            logger.error("خطا در Gemini STT: %s", exc)
+            logger.error("Gemini STT failed: %s", exc)
 
     raise RuntimeError("امکان پردازش فایل صوتی در حال حاضر فراهم نشد.")
 
 
-async def _convert_to_telegram_ogg(
-    raw_bytes: bytes,
-    input_ext: str = ".mp3",
-    is_raw_pcm: bool = False,
-) -> bytes:
-    """تبدیل غیرهمزمان صوت به OGG/Opus استاندارد ویس تلگرام با پاک‌سازی قطعی /tmp"""
-    in_path = ""
-    out_path = ""
+async def _to_telegram_ogg(raw: bytes, ext: str = ".mp3", pcm_rate: int = 0) -> bytes:
+    in_path, out_path = "", ""
     try:
-        with tempfile.NamedTemporaryFile(suffix=input_ext, dir="/tmp", delete=False) as f_in:
-            f_in.write(raw_bytes)
-            in_path = f_in.name
-
+        with tempfile.NamedTemporaryFile(suffix=ext, dir="/tmp", delete=False) as f:
+            f.write(raw)
+            in_path = f.name
         out_path = f"{in_path}.ogg"
 
-        if is_raw_pcm:
+        if pcm_rate > 0:
             cmd = [
-                "ffmpeg", "-y",
-                "-f", "s16le", "-ar", "24000", "-ac", "1",
-                "-i", in_path,
-                "-c:a", "libopus", "-b:a", "48k", "-vbr", "on", "-application", "voip",
-                out_path,
+                "ffmpeg", "-y", "-f", "s16le", "-ar", str(pcm_rate), "-ac", "1",
+                "-i", in_path, "-c:a", "libopus", "-b:a", "48k", "-vbr", "on",
+                "-application", "voip", out_path,
             ]
         else:
             cmd = [
-                "ffmpeg", "-y",
-                "-i", in_path,
-                "-c:a", "libopus", "-b:a", "48k", "-vbr", "on", "-application", "voip",
-                out_path,
+                "ffmpeg", "-y", "-i", in_path, "-c:a", "libopus", "-b:a", "48k",
+                "-vbr", "on", "-application", "voip", out_path,
             ]
 
         proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
+            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
         )
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=30.0)
         if proc.returncode != 0:
-            raise RuntimeError(f"خطای ffmpeg: {stderr.decode(errors='ignore')[:200]}")
-
+            raise RuntimeError(f"ffmpeg error: {err.decode(errors='ignore')[:180]}")
         with open(out_path, "rb") as f_out:
             return f_out.read()
     finally:
-        for path in (in_path, out_path):
-            if path and os.path.exists(path):
+        for p in (in_path, out_path):
+            if p and os.path.exists(p):
                 try:
-                    os.remove(path)
+                    os.remove(p)
                 except OSError:
                     pass
 
 
-async def _tts_with_gemini_model(model_name: str, text: str, gender: str) -> tuple[bytes, bool, str]:
-    if not _genai_client:
-        raise RuntimeError("کلید Gemini تعریف نشده است.")
-
-    voice_name = "Kore" if gender == "female" else "Puck"
-    response = await asyncio.wait_for(
-        _genai_client.aio.models.generate_content(
+async def _gemini_tts(model_name: str, text: str, gender: str) -> tuple[bytes, int, str]:
+    voice = "Aoede" if gender == "female" else "Puck"
+    res = await asyncio.wait_for(
+        _genai.aio.models.generate_content(
             model=model_name,
-            contents=(
-                "متن زیر را با لحنی کاملاً زنده، گرم، پرانرژی، صمیمی، غیررباتیک و کاملاً انسانی به زبان فارسی بخوان. "
-                "لحن گوینده دستیار صمیمی و محاوره‌ای باشد، با مکث‌های طبیعی:\n\n"
-                f"{text}"
-            ),
+            contents=f"Read the following Persian text warmly, naturally, and expressively:\n{text}",
             config=types.GenerateContentConfig(
                 response_modalities=["AUDIO"],
                 speech_config=types.SpeechConfig(
                     voice_config=types.VoiceConfig(
-                        prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
+                        prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice)
                     )
                 ),
             ),
         ),
-        timeout=30.0,
+        timeout=35.0,
     )
+    for part in res.candidates[0].content.parts:
+        inline = getattr(part, "inline_data", None)
+        if inline and inline.data:
+            mime = (inline.mime_type or "").lower()
+            if "pcm" in mime or "l16" in mime:
+                m = re.search(r"rate=(\d+)", mime)
+                rate = int(m.group(1)) if m else 24000
+                return inline.data, rate, ".pcm"
+            return inline.data, 0, ".wav" if "wav" in mime else ".mp3"
+    raise RuntimeError("No audio returned from Gemini TTS")
 
-    for part in response.candidates[0].content.parts:
-        if getattr(part, "inline_data", None) and part.inline_data.data:
-            mime = (part.inline_data.mime_type or "").lower()
-            is_pcm = "pcm" in mime or "l16" in mime
-            ext = ".pcm" if is_pcm else (".wav" if "wav" in mime else ".mp3")
-            return part.inline_data.data, is_pcm, ext
 
-    raise RuntimeError("داده صوتی دریافت نشد.")
+async def _edge_tts(text: str, gender: str) -> bytes:
+    voice = "fa-IR-FaridNeural" if gender == "male" else "fa-IR-DilaraNeural"
+    comm = edge_tts.Communicate(text=text, voice=voice, rate="-2%")
+    buf = bytearray()
+    async for chunk in comm.stream():
+        if chunk["type"] == "audio":
+            buf.extend(chunk["data"])
+    if not buf:
+        raise RuntimeError("Empty edge-tts audio")
+    return bytes(buf)
+
+
+async def generate_persian_voice(
+    text: str, gender: str = "female", prefer_gemini: bool = True
+) -> tuple[bytes, str]:
+    clean = text.replace("**", "").replace("###", "").replace("`", "").strip()[:2000]
+
+    if prefer_gemini and _genai:
+        models = []
+        for m in [GEMINI_TTS_MODEL, "gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts"]:
+            if m and m not in models:
+                models.append(m)
+        for model in models:
+            try:
+                raw, pcm_rate, ext = await _gemini_tts(model, clean, gender)
+                ogg = await _to_telegram_ogg(raw, ext=ext, pcm_rate=pcm_rate)
+                logger.info("TTS موفق با %s", model)
+                return ogg, f"Gemini ({model})"
+            except Exception as exc:
+                logger.warning("Gemini TTS (%s) ناموفق بود: %s", model, str(exc)[:180])
+
+    mp3 = await _edge_tts(clean, gender)
+    ogg = await _to_telegram_ogg(mp3, ext=".mp3", pcm_rate=0)
+    logger.info("TTS با Edge-TTS انجام شد")
+    return ogg, "Edge-TTS"
+
+# END_OF_AUDIO_FILE
