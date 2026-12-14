@@ -8,180 +8,168 @@ from gradio_client import Client
 from PIL import Image
 
 from config import (
-    BLAZE_IMAGE_MODEL,
-    CF_IMG2IMG_MODEL,
-    CF_TXT2IMG_MODEL,
-    CLOUDFLARE_ACCOUNT_ID,
-    CLOUDFLARE_API_TOKEN,
-    GROQ_ROUTER_MODEL,
-    HF_MUSIC_SPACE,
-    HF_TOKEN,
-    blaze_client,
-    groq_client,
+    BLAZE_IMAGE_MODEL, CF_IMG2IMG_MODEL, CF_TXT2IMG_MODEL,
+    CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN, GROQ_ROUTER_MODEL,
+    HF_MUSIC_SPACE, HF_TOKEN, blaze_client, groq_client,
 )
 
 logger = logging.getLogger(__name__)
 
 
-async def enhance_prompt_to_english(user_prompt: str, is_edit: bool = False) -> str:
-    """ترجمه و ارتقای دقیق و کنترل‌شده پرامپت فارسی به انگلیسی برای عکاسی محصول"""
+async def enhance_prompt_to_english(prompt: str, is_edit: bool = False) -> str:
     if not groq_client:
-        return user_prompt
-
-    lower_p = user_prompt.lower()
-    subject_lock = ""
-
-    # قفل کردن موضوع برای جلوگیری از انحراف مدل به سمت مناظر یا متن‌های عجیب
-    if any(k in lower_p for k in ["کفش", "کتونی", "کتانی", "پاافزار", "shoe", "sneaker", "footwear"]):
-        subject_lock = (
-            "CRITICAL REQUIREMENT: This is a footwear/shoe product. The image MUST depict physical shoes, "
-            "sneakers, or footwear as the prominent central subject in a professional commercial studio photography shot. "
-            "DO NOT generate landscapes, scenery, text, mountains, or anything other than a pair of shoes/sneakers. "
-            "Treat 'کفش شهپر' as 'Shahpar brand comfortable casual sneakers/shoes, Iranian footwear'."
-        )
-    elif any(k in lower_p for k in ["ماشین", "خودرو", "اتومبیل", "car", "vehicle"]):
-        subject_lock = "CRITICAL REQUIREMENT: This is a car/vehicle. The image MUST prominently feature a real automobile/car. Do NOT generate landscapes without the vehicle."
-    elif any(k in lower_p for k in ["لباس", "تیشرت", "پیراهن", "clothing", "shirt", "apparel"]):
-        subject_lock = "CRITICAL REQUIREMENT: This is apparel/clothing. The image MUST prominently show clothing/attire."
+        return prompt
+    lp = prompt.lower()
+    lock = ""
+    if any(k in lp for k in ("کفش", "کتونی", "کتانی", "shoe", "sneaker")):
+        lock = "MUST depict physical shoes/sneakers in a clean commercial studio photo. NO landscapes, NO text. 'شهپر' is Shahpar footwear brand."
+    elif any(k in lp for k in ("ماشین", "خودرو", "car")):
+        lock = "MUST prominently depict a real car/vehicle. NO random text."
+    elif any(k in lp for k in ("لباس", "تیشرت", "پیراهن", "shirt", "clothing")):
+        lock = "MUST prominently depict clothing/apparel. NO random text."
 
     sys_msg = (
-        "You are an expert prompt translator and prompt engineer for FLUX image generation.\n"
-        "Translate the user's Persian request into a detailed, high-quality, photorealistic English prompt.\n\n"
-        "STRICT INSTRUCTIONS:\n"
-        "1. Strictly preserve the requested subject. Never hallucinate mountains, fantasy cities, or outdoor landscapes unless explicitly requested.\n"
-        "2. For commercial products (like shoes, sneakers, objects), generate a clean, professional studio product photograph with realistic textures, materials, cinematic lighting, and sharp focus.\n"
-        "3. NEVER add random written text, typography, labels, or watermarks.\n"
-        f"{subject_lock}\n\n"
-        "Return ONLY the English prompt. No conversation, no quotes."
+        "Rewrite this image-editing request into a concise English prompt for FLUX. Return ONLY the prompt."
+        if is_edit else
+        f"Translate this request into a photorealistic English FLUX prompt with studio lighting and sharp focus. Never add text or watermarks. {lock} Return ONLY the English prompt."
     )
-
     try:
         resp = await asyncio.wait_for(
             groq_client.chat.completions.create(
                 model=GROQ_ROUTER_MODEL,
-                messages=[
-                    {"role": "system", "content": sys_msg},
-                    {"role": "user", "content": user_prompt},
-                ],
-                temperature=0.4,
+                messages=[{"role": "system", "content": sys_msg}, {"role": "user", "content": prompt}],
+                temperature=0.3,
             ),
             timeout=12.0,
         )
-        enhanced = (resp.choices[0].message.content or "").strip().strip('"')
-        return enhanced or user_prompt
+        return (resp.choices[0].message.content or "").strip().strip('"') or prompt
     except Exception as exc:
-        logger.warning("خطا در بهبود پرامپت: %s", exc)
-        return user_prompt
+        logger.warning("Prompt enhance failed: %s", exc)
+        return prompt
 
 
-def _parse_cf_image(resp: httpx.Response) -> bytes:
-    ctype = resp.headers.get("content-type", "").lower()
-    if ctype.startswith("image/"):
+def _parse_cf(resp: httpx.Response) -> bytes:
+    if resp.headers.get("content-type", "").lower().startswith("image/"):
         return resp.content
-
-    data = resp.json()
-    b64_img = (data.get("result") or {}).get("image")
-    if not b64_img:
-        raise RuntimeError(f"پاسخ نامعتبر Cloudflare: {str(data)[:180]}")
-    return base64.b64decode(b64_img)
+    b64 = (resp.json().get("result") or {}).get("image")
+    if not b64:
+        raise RuntimeError(f"Bad CF response: {resp.text[:150]}")
+    return base64.b64decode(b64)
 
 
-def _prepare_png(raw_bytes: bytes, max_side: int = 1024) -> bytes:
-    img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+def _to_png(raw: bytes, max_side: int = 1024) -> bytes:
+    img = Image.open(io.BytesIO(raw)).convert("RGB")
     img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
     out = io.BytesIO()
     img.save(out, format="PNG")
     return out.getvalue()
 
 
-async def generate_image(user_prompt: str) -> tuple[bytes, str, str]:
-    """تولید عکس: مسیر اصلی Cloudflare FLUX.1-schnell، پشتیبان BlazeAPI"""
-    en_prompt = await enhance_prompt_to_english(user_prompt, is_edit=False)
-    errors: list[str] = []
+async def _extract_blaze_img(res) -> bytes:
+    item = res.data[0]
+    if getattr(item, "b64_json", None):
+        return base64.b64decode(item.b64_json)
+    if getattr(item, "url", None):
+        async with httpx.AsyncClient(timeout=45.0) as c:
+            r = await c.get(item.url)
+            r.raise_for_status()
+            return r.content
+    raise RuntimeError("Empty BlazeAPI image")
 
+
+async def generate_image(user_prompt: str) -> tuple[bytes, str, str]:
+    en = await enhance_prompt_to_english(user_prompt, is_edit=False)
+    errs: list[str] = []
     if CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN:
         url = f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/run/{CF_TXT2IMG_MODEL}"
-        headers = {"Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}"}
+        hdrs = {"Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}"}
         try:
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                resp = await client.post(url, headers=headers, json={"prompt": en_prompt, "steps": 4})
-                if resp.status_code >= 400:
-                    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:150]}")
-                return _parse_cf_image(resp), en_prompt, "Cloudflare FLUX.1-schnell"
-        except Exception as exc:
-            errors.append(f"CF: {exc}")
-            logger.warning("خطا در تولید عکس Cloudflare: %s", exc)
-
+            async with httpx.AsyncClient(timeout=60.0) as c:
+                r = await c.post(url, headers=hdrs, json={"prompt": en, "steps": 4})
+                if r.status_code >= 400:
+                    raise RuntimeError(f"HTTP {r.status_code}: {r.text[:120]}")
+                return _parse_cf(r), en, "Cloudflare FLUX.1-schnell"
+        except Exception as e:
+            errs.append(f"CF: {e}")
     if blaze_client:
         try:
             res = await blaze_client.images.generate(
-                model=BLAZE_IMAGE_MODEL,
-                prompt=en_prompt,
-                size="1024x1024",
-                response_format="b64_json",
+                model=BLAZE_IMAGE_MODEL, prompt=en, size="1024x1024", response_format="b64_json"
             )
-            item = res.data[0]
-            if getattr(item, "b64_json", None):
-                return base64.b64decode(item.b64_json), en_prompt, "BlazeAPI"
-            if getattr(item, "url", None):
-                async with httpx.AsyncClient(timeout=45.0) as client:
-                    img_resp = await client.get(item.url)
-                    img_resp.raise_for_status()
-                    return img_resp.content, en_prompt, "BlazeAPI"
-        except Exception as exc:
-            errors.append(f"Blaze: {exc}")
-            logger.error("خطا در پشتیبان BlazeAPI: %s", exc)
-
-    detail = " | ".join(errors) if errors else "سرویس‌های عکاسی غیرفعال هستند."
-    raise RuntimeError(f"تولید تصویر ناموفق بود ({detail[:180]})")
+            return await _extract_blaze_img(res), en, "BlazeAPI"
+        except Exception as e:
+            errs.append(f"Blaze: {e}")
+    raise RuntimeError(f"Image gen failed ({' | '.join(errs)[:160]})")
 
 
 async def edit_image(user_prompt: str, source_images: list[bytes]) -> tuple[bytes, str, str]:
-    """ادیت عکس: مسیر اصلی Cloudflare FLUX.2-dev، پشتیبان BlazeAPI"""
     if not source_images:
-        raise ValueError("تصویری برای ویرایش یافت نشد.")
-
-    en_prompt = await enhance_prompt_to_english(user_prompt, is_edit=True)
-    prepared_imgs = [await asyncio.to_thread(_prepare_png, raw) for raw in source_images[:4]]
-    errors: list[str] = []
-
+        raise ValueError("No image provided")
+    en = await enhance_prompt_to_english(user_prompt, is_edit=True)
+    pngs = [await asyncio.to_thread(_to_png, b) for b in source_images[:4]]
+    errs: list[str] = []
     if CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN:
         url = f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/run/{CF_IMG2IMG_MODEL}"
-        headers = {"Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}"}
-        files = [("prompt", (None, en_prompt))]
-        for idx, png_bytes in enumerate(prepared_imgs):
-            files.append((f"input_image_{idx}", (f"input_{idx}.png", png_bytes, "image/png")))
-
+        hdrs = {"Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}"}
+        files = [("prompt", (None, en))] + [
+            (f"input_image_{i}", (f"in_{i}.png", b, "image/png")) for i, b in enumerate(pngs)
+        ]
         try:
-            async with httpx.AsyncClient(timeout=90.0) as client:
-                resp = await client.post(url, headers=headers, files=files)
-                if resp.status_code >= 400:
-                    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:150]}")
-                return _parse_cf_image(resp), en_prompt, "Cloudflare FLUX.2-dev"
-        except Exception as exc:
-            errors.append(f"CF: {exc}")
-            logger.warning("خطا در ادیت عکس Cloudflare: %s", exc)
-
+            async with httpx.AsyncClient(timeout=90.0) as c:
+                r = await c.post(url, headers=hdrs, files=files)
+                if r.status_code >= 400:
+                    raise RuntimeError(f"HTTP {r.status_code}: {r.text[:120]}")
+                return _parse_cf(r), en, "Cloudflare FLUX.2-dev"
+        except Exception as e:
+            errs.append(f"CF: {e}")
     if blaze_client:
         try:
-            buf = io.BytesIO(prepared_imgs[0])
+            buf = io.BytesIO(pngs[0])
             buf.name = "image.png"
             res = await blaze_client.images.edit(
-                model=BLAZE_IMAGE_MODEL,
-                image=buf,
-                prompt=en_prompt,
-                response_format="b64_json",
+                model=BLAZE_IMAGE_MODEL, image=buf, prompt=en, response_format="b64_json"
             )
-            item = res.data[0]
-            if getattr(item, "b64_json", None):
-                return base64.b64decode(item.b64_json), en_prompt, "BlazeAPI"
-            if getattr(item, "url", None):
-                async with httpx.AsyncClient(timeout=45.0) as client:
-                    img_resp = await client.get(item.url)
-                    img_resp.raise_for_status()
-                    return img_resp.content, en_prompt, "BlazeAPI"
-        except Exception as exc:
-            errors.append(f"Blaze: {exc}")
-            logger.error("خطا در ادیت عکس BlazeAPI: %s", exc)
+            return await _extract_blaze_img(res), en, "BlazeAPI"
+        except Exception as e:
+            errs.append(f"Blaze: {e}")
+    raise RuntimeError(f"Image edit failed ({' | '.join(errs)[:160]})")
 
-    detail = " | ".join(errors) if errors else "سرویس‌های ویر
+
+def _sync_music_hf(tags: str, lyrics: str, duration: float = 30.0) -> bytes:
+    if not HF_TOKEN:
+        raise RuntimeError("HF_TOKEN is missing")
+    try:
+        client = Client(HF_MUSIC_SPACE, token=HF_TOKEN)
+    except TypeError:
+        client = Client(HF_MUSIC_SPACE, hf_token=HF_TOKEN)
+    res = client.predict(
+        audio_duration=duration, prompt=tags, lyrics=lyrics or "[instrumental]",
+        infer_step=27, guidance_scale=15.0, scheduler_type="euler",
+        cfg_type="apg", omega_scale=10.0, api_name="/__call__",
+    )
+    path = res[0] if isinstance(res, (list, tuple)) else res
+    if isinstance(path, dict):
+        path = path.get("path") or path.get("url")
+    if not path or not os.path.exists(path):
+        raise RuntimeError("No audio file returned from HuggingFace")
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+async def generate_music(user_prompt: str, style_tags: str = "", lyrics: str = "") -> tuple[bytes, str]:
+    if not style_tags:
+        style_tags = await enhance_prompt_to_english(
+            f"Comma-separated English music genre, mood, tempo, instruments for: {user_prompt}"
+        )
+    audio = await asyncio.wait_for(
+        asyncio.to_thread(_sync_music_hf, style_tags, lyrics, 30.0), timeout=180.0
+    )
+    return audio, style_tags
+
+# END_OF_MEDIA_FILE
