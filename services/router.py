@@ -10,10 +10,11 @@ ROUTER_SYSTEM_PROMPT = """
 بر اساس پیام کاربر و وضعیت پیوست بودن تصویر (has_image)، دقیقاً یکی از ۵ نیت زیر را انتخاب کن و خروجی را فقط به صورت JSON معتبر برگردان:
 
 1. "generate_image": کاربر می‌خواهد عکس جدیدی بسازد/خلق کند/طراحی کند (وقتی تصویر مرجعی برای ویرایش وجود ندارد یا صراحتاً عکس جدید می‌خواهد).
+   نکته بسیار مهم: اگر کاربر گفت "بکش"، "طراحی کن"، "عکس بساز"، "تصویر بساز"، "یک عکس از"، "نقاشی"، "لوگو"، "پوستر"، "طرح"، حتماً "generate_image" است.
 2. "edit_image": فقط زمانی که has_image=true است و کاربر می‌خواهد روی عکس پیوست‌شده تغییری اعمال کند (حذف پس‌زمینه، تغییر لباس، تغییر نور، تبدیل به سبک دیگر، اضافه یا کم کردن سوژه و...).
-   توجه: اگر has_image=true باشد اما کاربر فقط سؤال بپرسد (مثلاً "این چیه؟"، "متنش رو ترجمه کن"، "نقدش کن")، نیت باید "chat" باشد نه "edit_image"!
+   توجه: اگر has_image=true باشد اما کاربر فقط سؤال بپرسد (مثلاً "این چیه؟"، "نقدش کن")، نیت باید "chat" باشد نه "edit_image"!
 3. "tts": کاربر می‌خواهد متنی را با صدا/ویس برایش بخوانی یا یک پیام صوتی بسازی (مثلاً "این متنو برام بخون"، "ویسش کن"، "با صدای آقا بگو...").
-4. "music": کاربر می‌خواهد آهنگ، موزیک، بیت یا موسیقی پس‌زمینه بسازی.
+4. "music": کاربر می‌خواهد آهنگ، موزیک، بیت یا موسیقی پس‌زمینه بسازی (مثلاً "یه موزیک ملایم تولید کن"، "آهنگ بساز").
 5. "chat": هر نوع گفت‌وگو، سؤال عمومی/تخصصی، کدنویسی، ترجمه، تحلیل تصویر یا پاسخ به ویس عادی.
 
 قالب JSON اجباری:
@@ -27,6 +28,44 @@ ROUTER_SYSTEM_PROMPT = """
 """
 
 
+def check_fast_path_intent(text: str, has_image: bool) -> str | None:
+    """تشخیص سریع کلمات کلیدی برای جلوگیری از خطای روتر"""
+    t = text.lower().strip()
+
+    # تشخیص سریع ساخت عکس
+    img_keywords = [
+        "بکش", "طراحی کن", "عکس برام", "تصویر برام", "طراحی عکس", "عکس بساز",
+        "تصویر بساز", "نقاشی بکش", "عکس بکش", "لوگو طراحی", "پوستر طراحی",
+        "عکس تولید کن", "تصویر تولید کن", "یک عکس از", "یه عکس از", "تصویری از",
+        "عکس فانتزی", "طراحی کن برام", "برام بکش", "نقاشی کن", "طرح بکش",
+        "لوگو بکش", "طراحی پوستر", "طراحی لوگو", "عکس یک", "تصویر یک",
+        "generate image", "draw a", "make a photo", "create image"
+    ]
+    if any(k in t for k in img_keywords) and not has_image:
+        if not any(q in t for q in ["این چیه", "نظرت در مورد", "تحلیل"]):
+            return "generate_image"
+
+    # تشخیص سریع ساخت موزیک
+    music_keywords = [
+        "موزیک", "آهنگ", "موسیقی", "ترانه", "بیت بساز", "ملودی", "تولید موزیک",
+        "ساخت موزیک", "ساخت آهنگ", "آهنگ بساز", "موزیک ملایم", "آهنگ ملایم",
+        "generate music", "make music", "create music"
+    ]
+    if any(k in t for k in music_keywords):
+        if not any(q in t for q in ["این آهنگ", "اسم این"]):
+            return "music"
+
+    # تشخیص سریع ویس
+    tts_keywords = [
+        "ویسش کن", "صداش کن", "برام بخون", "با صدای", "بخوان", "تبدیل به ویس",
+        "تبدیل به صدا", "خوانش", "صوتی کن", "ویس کن", "صدا کن", "text to speech"
+    ]
+    if any(k in t for k in tts_keywords):
+        return "tts"
+
+    return None
+
+
 async def route_intent(text: str, has_image: bool = False) -> dict:
     default_result = {
         "intent": "chat",
@@ -38,6 +77,18 @@ async def route_intent(text: str, has_image: bool = False) -> dict:
 
     if not text.strip():
         return default_result
+
+    # بررسی مسیر سریع
+    fast_intent = check_fast_path_intent(text, has_image)
+    if fast_intent:
+        logger.info("مسیریابی سریع تشخیص داده شد: %s", fast_intent)
+        return {
+            "intent": fast_intent,
+            "payload": text,
+            "voice_gender": "female",
+            "music_style": "",
+            "lyrics": "",
+        }
 
     user_content = json.dumps(
         {"has_image": has_image, "user_message": text},
