@@ -6,64 +6,28 @@ from config import GEMINI_API_KEY, GROQ_ROUTER_MODEL, PROVIDERS, groq_client
 logger = logging.getLogger(__name__)
 
 ROUTER_SYSTEM_PROMPT = """
-تو یک مسیریاب هوشمند (Intent Router) برای ربات تلگرام هستی.
-بر اساس پیام کاربر و وضعیت پیوست بودن تصویر (has_image)، دقیقاً یکی از ۵ نیت زیر را انتخاب کن و خروجی را فقط به صورت JSON معتبر برگردان:
+تو یک مسیریاب هوشمند (Intent Router) دقیق برای یک ربات تلگرام هستی.
+بر اساس پیام کاربر و وضعیت پیوست بودن تصویر (has_image)، دقیقاً یکی از ۵ نیت زیر را انتخاب کن و فقط و فقط یک آبجکت JSON برگردان:
 
-1. "generate_image": کاربر می‌خواهد عکس جدیدی بسازد/خلق کند/طراحی کند (وقتی تصویر مرجعی برای ویرایش وجود ندارد یا صراحتاً عکس جدید می‌خواهد).
-   نکته بسیار مهم: اگر کاربر گفت "بکش"، "طراحی کن"، "عکس بساز"، "تصویر بساز"، "یک عکس از"، "نقاشی"، "لوگو"، "پوستر"، "طرح"، حتماً "generate_image" است.
-2. "edit_image": فقط زمانی که has_image=true است و کاربر می‌خواهد روی عکس پیوست‌شده تغییری اعمال کند (حذف پس‌زمینه، تغییر لباس، تغییر نور، تبدیل به سبک دیگر، اضافه یا کم کردن سوژه و...).
-   توجه: اگر has_image=true باشد اما کاربر فقط سؤال بپرسد (مثلاً "این چیه؟"، "نقدش کن")، نیت باید "chat" باشد نه "edit_image"!
-3. "tts": کاربر می‌خواهد متنی را با صدا/ویس برایش بخوانی یا یک پیام صوتی بسازی (مثلاً "این متنو برام بخون"، "ویسش کن"، "با صدای آقا بگو...").
-4. "music": کاربر می‌خواهد آهنگ، موزیک، بیت یا موسیقی پس‌زمینه بسازی (مثلاً "یه موزیک ملایم تولید کن"، "آهنگ بساز").
-5. "chat": هر نوع گفت‌وگو، سؤال عمومی/تخصصی، کدنویسی، ترجمه، تحلیل تصویر یا پاسخ به ویس عادی.
+1. "generate_image": کاربر می‌خواهد عکس، تصویر، نقاشی، پوستر، لوگو، طرح یا منظره جدیدی بکشد/بسازد/طراحی کند (وقتی تصویر پیوست‌شده وجود ندارد).
+   مثال‌ها: "یه کفش خیالی طراحی کن"، "عکس یه گربه بکش"، "طراحی لوگو استودیو اکتا"، "یه نقاشی فانتزی برام بساز"، "طرح یک پوستر کفش".
+2. "edit_image": کاربر عکسی فرستاده یا ریپلای کرده و می‌خواهد روی آن تغییری اعمال کند (has_image=true).
+   مثال‌ها: "پس‌زمینه اینو حذف کن"، "لباسشو قرمز کن"، "این عکسم رو ادیت کن".
+3. "tts": کاربر می‌خواهد متنی با صدا/ویس خوانده شود یا پیام صوتی تولید شود.
+   مثال‌ها: "این متنو برام بخون"، "ویسش کن"، "با صدای خانم بگو"، "پیام صوتی بده".
+4. "music": کاربر می‌خواهد آهنگ، موزیک، ملودی یا موسیقی ساخته شود.
+   مثال‌ها: "یه موزیک ملایم تولید کن"، "یه آهنگ لوفای بساز"، "برام موسیقی بساز".
+5. "chat": هر نوع گفت‌وگو، سوال، تحلیل عکس، ترجمه، کدنویسی یا پاسخ متنی عادی.
 
-قالب JSON اجباری:
+قالب خروجی دقیق:
 {
   "intent": "chat" | "generate_image" | "edit_image" | "tts" | "music",
-  "payload": "متن تمیزشده برای اجرا (مثلاً برای tts فقط متنی که باید خوانده شود بدون عبارت 'اینو بخون'؛ برای عکس/موزیک توصیف دقیق درخواست کاربر)",
+  "payload": "متن خالص درخواست کاربر (توصیف تصویر، متن ویس یا سبک موزیک)",
   "voice_gender": "female" | "male",
-  "music_style": "سبک و سازها به انگلیسی (فقط برای music، در غیر این صورت خالی)",
-  "lyrics": "متن ترانه اگر کاربر داده یا درخواست ترانه داشته (فقط برای music، برای بی‌کلام [instrumental])"
+  "music_style": "سبک موسیقی به انگلیسی",
+  "lyrics": "متن ترانه در صورت وجود"
 }
 """
-
-
-def check_fast_path_intent(text: str, has_image: bool) -> str | None:
-    """تشخیص سریع کلمات کلیدی برای جلوگیری از خطای روتر"""
-    t = text.lower().strip()
-
-    # تشخیص سریع ساخت عکس
-    img_keywords = [
-        "بکش", "طراحی کن", "عکس برام", "تصویر برام", "طراحی عکس", "عکس بساز",
-        "تصویر بساز", "نقاشی بکش", "عکس بکش", "لوگو طراحی", "پوستر طراحی",
-        "عکس تولید کن", "تصویر تولید کن", "یک عکس از", "یه عکس از", "تصویری از",
-        "عکس فانتزی", "طراحی کن برام", "برام بکش", "نقاشی کن", "طرح بکش",
-        "لوگو بکش", "طراحی پوستر", "طراحی لوگو", "عکس یک", "تصویر یک",
-        "generate image", "draw a", "make a photo", "create image"
-    ]
-    if any(k in t for k in img_keywords) and not has_image:
-        if not any(q in t for q in ["این چیه", "نظرت در مورد", "تحلیل"]):
-            return "generate_image"
-
-    # تشخیص سریع ساخت موزیک
-    music_keywords = [
-        "موزیک", "آهنگ", "موسیقی", "ترانه", "بیت بساز", "ملودی", "تولید موزیک",
-        "ساخت موزیک", "ساخت آهنگ", "آهنگ بساز", "موزیک ملایم", "آهنگ ملایم",
-        "generate music", "make music", "create music"
-    ]
-    if any(k in t for k in music_keywords):
-        if not any(q in t for q in ["این آهنگ", "اسم این"]):
-            return "music"
-
-    # تشخیص سریع ویس
-    tts_keywords = [
-        "ویسش کن", "صداش کن", "برام بخون", "با صدای", "بخوان", "تبدیل به ویس",
-        "تبدیل به صدا", "خوانش", "صوتی کن", "ویس کن", "صدا کن", "text to speech"
-    ]
-    if any(k in t for k in tts_keywords):
-        return "tts"
-
-    return None
 
 
 async def route_intent(text: str, has_image: bool = False) -> dict:
@@ -75,23 +39,27 @@ async def route_intent(text: str, has_image: bool = False) -> dict:
         "lyrics": "",
     }
 
-    if not text.strip():
+    clean_text = text.strip()
+    if not clean_text:
         return default_result
 
-    # بررسی مسیر سریع
-    fast_intent = check_fast_path_intent(text, has_image)
-    if fast_intent:
-        logger.info("مسیریابی سریع تشخیص داده شد: %s", fast_intent)
-        return {
-            "intent": fast_intent,
-            "payload": text,
-            "voice_gender": "female",
-            "music_style": "",
-            "lyrics": "",
-        }
+    # بررسی سخت‌گیرانه کلمات کلیدی تصویر برای پیشگیری از خطای چت
+    lower_text = clean_text.lower()
+    img_triggers = ["بکش", "طراحی کن", "عکس بساز", "تصویر بساز", "نقاشی", "لوگو", "پوستر", "طرح بکش", "خلق کن", "تصویرسازی", "draw", "paint", "generate photo", "generate image", "make photo", "create image"]
+    if not has_image and any(t in lower_text for t in img_triggers):
+        default_result["intent"] = "generate_image"
+        default_result["payload"] = clean_text
+        return default_result
+
+    # بررسی کلمات کلیدی موزیک
+    music_triggers = ["موزیک", "آهنگ", "موسیقی", "ملودی", "بیت بساز", "music", "song", "beat"]
+    if any(t in lower_text for t in music_triggers):
+        default_result["intent"] = "music"
+        default_result["payload"] = clean_text
+        return default_result
 
     user_content = json.dumps(
-        {"has_image": has_image, "user_message": text},
+        {"has_image": has_image, "user_message": clean_text},
         ensure_ascii=False,
     )
 
@@ -111,7 +79,7 @@ async def route_intent(text: str, has_image: bool = False) -> dict:
             )
             raw = resp.choices[0].message.content or "{}"
             parsed = json.loads(raw)
-            return _validate_route(parsed, has_image, text)
+            return _validate_route(parsed, has_image, clean_text)
         except Exception as exc:
             logger.warning("خطا در روتر Groq (%s)؛ سوییچ به Gemini...", exc)
 
@@ -133,7 +101,7 @@ async def route_intent(text: str, has_image: bool = False) -> dict:
                 )
                 raw = resp.choices[0].message.content or "{}"
                 parsed = json.loads(raw)
-                return _validate_route(parsed, has_image, text)
+                return _validate_route(parsed, has_image, clean_text)
             except Exception as exc:
                 logger.warning("خطا در روتر پشتیبان Gemini: %s", exc)
 
