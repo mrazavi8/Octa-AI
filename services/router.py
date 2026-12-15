@@ -1,121 +1,110 @@
 import asyncio
 import json
 import logging
-from config import GEMINI_API_KEY, GROQ_ROUTER_MODEL, PROVIDERS, groq_client
+import re
+from config import GROQ_ROUTER_MODEL, PROVIDERS, groq_client
 
 logger = logging.getLogger(__name__)
 
-ROUTER_SYSTEM_PROMPT = """
-تو یک مسیریاب هوشمند (Intent Router) دقیق برای یک ربات تلگرام هستی.
-بر اساس پیام کاربر و وضعیت پیوست بودن تصویر (has_image)، دقیقاً یکی از ۵ نیت زیر را انتخاب کن و فقط و فقط یک آبجکت JSON برگردان:
+IMG_NOUN_RE = re.compile(
+    r"(عکس|عکسی|تصویر|تصویری|پوستر|لوگو|نقاشی|طرح|کاور|بنر|والپیپر|آواتار|موکاپ|مکاپ|تصویرسازی|image|photo|picture|poster|logo)",
+    re.IGNORECASE,
+)
+IMG_VERB_RE = re.compile(
+    r"(بساز|بکش|درست\s*کن|طراحی\s*کن|جنریت|تولید\s*کن|خلق\s*کن|ایجاد\s*کن|بزن|بده|generate|create|draw|make|design)",
+    re.IGNORECASE,
+)
+PROMPT_ASK_RE = re.compile(r"(پرامپت|prompt|چطور|چجوری|آموزش|معرفی\s*سایت)", re.IGNORECASE)
+EDIT_RE = re.compile(
+    r"(ادیت|ویرایش|تغییر|عوض\s*کن|حذف\s*کن|پاک\s*کن|اضافه\s*کن|تبدیل\s*کن|واقعی\s*کن|باکیفیت\s*کن|روتوش|پس[\s‌]*زمینه|بک[\s‌]*گراند|رنگش|نورش|لباسش|realistic|edit|remove|replace|change)",
+    re.IGNORECASE,
+)
+MUSIC_RE = re.compile(r"(موزیک|آهنگ|موسیقی|ملودی|بیت\s*بساز|music|song)", re.IGNORECASE)
+TTS_RE = re.compile(r"(ویسش\s*کن|برام\s*بخون|به\s*ویس|تبدیل\s*به\s*ویس|با\s*صدا\s*بگو|پیام\s*صوتی\s*بساز)", re.IGNORECASE)
 
-1. "generate_image": کاربر می‌خواهد عکس، تصویر، نقاشی، پوستر، لوگو، طرح یا منظره جدیدی بکشد/بسازد/طراحی کند (وقتی تصویر پیوست‌شده وجود ندارد).
-   مثال‌ها: "یه کفش خیالی طراحی کن"، "عکس یه گربه بکش"، "طراحی لوگو استودیو اکتا"، "یه نقاشی فانتزی برام بساز"، "طرح یک پوستر کفش".
-2. "edit_image": کاربر عکسی فرستاده یا ریپلای کرده و می‌خواهد روی آن تغییری اعمال کند (has_image=true).
-   مثال‌ها: "پس‌زمینه اینو حذف کن"، "لباسشو قرمز کن"، "این عکسم رو ادیت کن".
-3. "tts": کاربر می‌خواهد متنی با صدا/ویس خوانده شود یا پیام صوتی تولید شود.
-   مثال‌ها: "این متنو برام بخون"، "ویسش کن"، "با صدای خانم بگو"، "پیام صوتی بده".
-4. "music": کاربر می‌خواهد آهنگ، موزیک، ملودی یا موسیقی ساخته شود.
-   مثال‌ها: "یه موزیک ملایم تولید کن"، "یه آهنگ لوفای بساز"، "برام موسیقی بساز".
-5. "chat": هر نوع گفت‌وگو، سوال، تحلیل عکس، ترجمه، کدنویسی یا پاسخ متنی عادی.
+ROUTER_PROMPT = """
+تو مسیریاب دقیق (Intent Router) ربات تلگرام هستی. فقط یک JSON معتبر برگردان:
+- "generate_image": کاربر می‌خواهد عکس/تصویر/پوستر/لوگو بسازی (has_image=false).
+- "edit_image": کاربر عکس پیوست کرده (has_image=true) و تغییر روی آن می‌خواهد. اگر فقط سوال درباره عکس می‌پرسد باید "chat" باشد.
+- "tts": کاربر می‌خواهد متنی را با صدا/ویس بخوانی.
+- "music": کاربر درخواست ساخت موزیک یا آهنگ دارد.
+- "chat": گفت‌وگو، تحلیل عکس، نوشتن پرامپت، سوال عمومی یا تخصصی.
 
-قالب خروجی دقیق:
-{
-  "intent": "chat" | "generate_image" | "edit_image" | "tts" | "music",
-  "payload": "متن خالص درخواست کاربر (توصیف تصویر، متن ویس یا سبک موزیک)",
-  "voice_gender": "female" | "male",
-  "music_style": "سبک موسیقی به انگلیسی",
-  "lyrics": "متن ترانه در صورت وجود"
-}
+قالب دقیق JSON:
+{"intent":"chat|generate_image|edit_image|tts|music","payload":"متن تمیزشده","voice_gender":"female|male","music_style":"تگ انگلیسی سبک موزیک","lyrics":"متن ترانه یا [instrumental]"}
 """
 
 
+def _extract_json(raw: str) -> dict:
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.DOTALL)
+    m = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+    return json.loads(m.group(0) if m else cleaned)
+
+
 async def route_intent(text: str, has_image: bool = False) -> dict:
-    default_result = {
+    base = {
         "intent": "chat",
-        "payload": text,
+        "payload": text.strip(),
         "voice_gender": "female",
         "music_style": "",
         "lyrics": "",
     }
+    clean = text.strip()
+    if not clean:
+        return base
 
-    clean_text = text.strip()
-    if not clean_text:
-        return default_result
+    # ۱. تشخیص قطعی و فوری فارسی (بدون خطا روی جملات بلند و ویس‌ها)
+    if TTS_RE.search(clean):
+        base["intent"] = "tts"
+        if any(w in clean for w in ("آقا", "مرد", "پسر")):
+            base["voice_gender"] = "male"
+        return base
 
-    # بررسی سخت‌گیرانه کلمات کلیدی تصویر برای پیشگیری از خطای چت
-    lower_text = clean_text.lower()
-    img_triggers = ["بکش", "طراحی کن", "عکس بساز", "تصویر بساز", "نقاشی", "لوگو", "پوستر", "طرح بکش", "خلق کن", "تصویرسازی", "draw", "paint", "generate photo", "generate image", "make photo", "create image"]
-    if not has_image and any(t in lower_text for t in img_triggers):
-        default_result["intent"] = "generate_image"
-        default_result["payload"] = clean_text
-        return default_result
+    if has_image and EDIT_RE.search(clean) and not PROMPT_ASK_RE.search(clean):
+        base["intent"] = "edit_image"
+        return base
 
-    # بررسی کلمات کلیدی موزیک
-    music_triggers = ["موزیک", "آهنگ", "موسیقی", "ملودی", "بیت بساز", "music", "song", "beat"]
-    if any(t in lower_text for t in music_triggers):
-        default_result["intent"] = "music"
-        default_result["payload"] = clean_text
-        return default_result
+    if not has_image and IMG_NOUN_RE.search(clean) and IMG_VERB_RE.search(clean) and not PROMPT_ASK_RE.search(clean):
+        base["intent"] = "generate_image"
+        return base
 
-    user_content = json.dumps(
-        {"has_image": has_image, "user_message": clean_text},
-        ensure_ascii=False,
-    )
+    if MUSIC_RE.search(clean) and IMG_VERB_RE.search(clean) and not PROMPT_ASK_RE.search(clean):
+        base["intent"] = "music"
+        return base
 
-    if groq_client:
+    # ۲. مسیریابی هوشمند با LLM (اولویت Tooken / Gemini / Groq)
+    user_payload = json.dumps({"has_image": has_image, "user_message": clean}, ensure_ascii=False)
+    routers = [(p["client"], p["models"][0], p["name"]) for p in PROVIDERS if p["models"]]
+    if groq_client and not any(r[2] == "Groq" for r in routers):
+        routers.append((groq_client, GROQ_ROUTER_MODEL, "Groq"))
+
+    for client, model, name in routers:
         try:
             resp = await asyncio.wait_for(
-                groq_client.chat.completions.create(
-                    model=GROQ_ROUTER_MODEL,
+                client.chat.completions.create(
+                    model=model,
                     messages=[
-                        {"role": "system", "content": ROUTER_SYSTEM_PROMPT},
-                        {"role": "user", "content": user_content},
+                        {"role": "system", "content": ROUTER_PROMPT},
+                        {"role": "user", "content": user_payload},
                     ],
                     temperature=0.0,
-                    response_format={"type": "json_object"},
                 ),
-                timeout=10.0,
+                timeout=12.0,
             )
-            raw = resp.choices[0].message.content or "{}"
-            parsed = json.loads(raw)
-            return _validate_route(parsed, has_image, clean_text)
+            parsed = _extract_json(resp.choices[0].message.content or "{}")
+            return _validate_route(parsed, has_image, clean)
         except Exception as exc:
-            logger.warning("خطا در روتر Groq (%s)؛ سوییچ به Gemini...", exc)
+            logger.warning("Router %s failed: %s", name, exc)
 
-    if GEMINI_API_KEY and PROVIDERS:
-        gemini_provider = next((p for p in PROVIDERS if p["name"] == "Google Gemini"), None)
-        if gemini_provider:
-            try:
-                resp = await asyncio.wait_for(
-                    gemini_provider["client"].chat.completions.create(
-                        model=gemini_provider["models"][0],
-                        messages=[
-                            {"role": "system", "content": ROUTER_SYSTEM_PROMPT},
-                            {"role": "user", "content": user_content},
-                        ],
-                        temperature=0.0,
-                        response_format={"type": "json_object"},
-                    ),
-                    timeout=12.0,
-                )
-                raw = resp.choices[0].message.content or "{}"
-                parsed = json.loads(raw)
-                return _validate_route(parsed, has_image, clean_text)
-            except Exception as exc:
-                logger.warning("خطا در روتر پشتیبان Gemini: %s", exc)
-
-    return default_result
+    return base
 
 
 def _validate_route(data: dict, has_image: bool, original_text: str) -> dict:
-    valid_intents = {"chat", "generate_image", "edit_image", "tts", "music"}
     intent = data.get("intent", "chat")
-    if intent not in valid_intents:
+    if intent not in {"chat", "generate_image", "edit_image", "tts", "music"}:
         intent = "chat"
     if intent == "edit_image" and not has_image:
         intent = "generate_image"
-
     return {
         "intent": intent,
         "payload": (data.get("payload") or original_text).strip(),
@@ -123,3 +112,5 @@ def _validate_route(data: dict, has_image: bool, original_text: str) -> dict:
         "music_style": (data.get("music_style") or "").strip(),
         "lyrics": (data.get("lyrics") or "").strip(),
     }
+
+# END_OF_ROUTER_FILE
