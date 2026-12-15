@@ -3,7 +3,6 @@ from openai import AsyncOpenAI
 
 
 def clean_env(name: str, default: str = "") -> str:
-    """خواندن متغیر محیطی و حذف فاصله‌ها یا کوتیشن‌های اضافه احتمالی"""
     val = os.getenv(name, default).strip()
     if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
         val = val[1:-1].strip()
@@ -11,30 +10,22 @@ def clean_env(name: str, default: str = "") -> str:
 
 
 def safe_int(name: str, default: int) -> int:
-    """تبدیل ایمن متغیر محیطی به عدد صحیح بدون کرش کردن در صورت مقدار نامعتبر"""
     val = clean_env(name)
-    if not val:
-        return default
     try:
-        return int(val)
+        return int(val) if val else default
     except ValueError:
         return default
 
 
 def clean_api_key(name: str) -> str:
-    """پاک‌سازی کلید API از فاصله، کوتیشن یا پیشوند Bearer"""
     val = clean_env(name)
-    if val.lower().startswith("bearer "):
-        val = val[7:].strip()
-    return val
+    return val[7:].strip() if val.lower().startswith("bearer ") else val
 
 
 def mask_key(key: str) -> str:
-    """نمایش امن ۴ کاراکتر اول و طول کلید برای عیب‌یابی"""
     if not key:
         return "تعریف نشده"
-    prefix = key[:4] if len(key) >= 4 else key
-    return f"{prefix}... ({len(key)} کاراکتر)"
+    return f"{key[:4]}... ({len(key)} کاراکتر)"
 
 
 def build_model_list(env_var: str, defaults: list[str]) -> list[str]:
@@ -46,24 +37,23 @@ def build_model_list(env_var: str, defaults: list[str]) -> list[str]:
     return models
 
 
-# --- تنظیمات پایه و برند ---
 TELEGRAM_BOT_TOKEN = clean_env("TELEGRAM_BOT_TOKEN")
 BRAND_NAME = clean_env("BRAND_NAME", "استودیو اکتا")
-BRAND_BIO = clean_env(
-    "BRAND_BIO",
-    "تخصصی در زمینه طراحی سایت، برندینگ و طراحی گرافیک",
-)
+BRAND_BIO = clean_env("BRAND_BIO", "تخصصی در زمینه طراحی سایت، برندینگ و طراحی گرافیک")
 ADMIN_USER_ID = safe_int("ADMIN_USER_ID", 0)
 
 MAX_HISTORY = safe_int("MAX_HISTORY", 10)
 STREAM_EDIT_INTERVAL = 0.85
-MAX_IMAGE_BYTES = 10 * 1024 * 1024  # ۱۰ مگابایت
-MAX_AUDIO_BYTES = 24 * 1024 * 1024  # ۲۴ مگابایت (سقف Groq برابر ۲۵ مگابایت است)
-
-DAILY_IMAGE_LIMIT = safe_int("DAILY_IMAGE_LIMIT", 10)
-DAILY_MUSIC_LIMIT = safe_int("DAILY_MUSIC_LIMIT", 2)
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_AUDIO_BYTES = 24 * 1024 * 1024
+DAILY_IMAGE_LIMIT = safe_int("DAILY_IMAGE_LIMIT", 15)
+DAILY_MUSIC_LIMIT = safe_int("DAILY_MUSIC_LIMIT", 3)
 
 # --- کلیدهای API ---
+TOOKEN_API_KEY = clean_api_key("TOOKEN_API_KEY")
+TOOKEN_BASE_URL = clean_env("TOOKEN_BASE_URL", "https://tooken.club/v1")
+TOOKEN_IMAGE_MODEL = clean_env("TOOKEN_IMAGE_MODEL", "gpt-image-2.5-sunburst")
+
 GEMINI_API_KEY = clean_api_key("GEMINI_API_KEY")
 GROQ_API_KEY = clean_api_key("GROQ_API_KEY")
 OPENROUTER_API_KEY = clean_api_key("OPENROUTER_API_KEY")
@@ -80,50 +70,59 @@ GEMINI_TTS_MODEL = clean_env("GEMINI_TTS_MODEL", "gemini-2.5-flash-preview-tts")
 CF_TXT2IMG_MODEL = clean_env("CF_TXT2IMG_MODEL", "@cf/black-forest-labs/flux-1-schnell")
 CF_IMG2IMG_MODEL = clean_env("CF_IMG2IMG_MODEL", "@cf/black-forest-labs/flux-2-dev")
 BLAZE_IMAGE_MODEL = clean_env("BLAZE_IMAGE_MODEL", "free/gpt-image-2")
-HF_MUSIC_SPACE = clean_env("HF_MUSIC_SPACE", "ACE-Music/ACE-Step")
+HF_MUSIC_SPACE = clean_env("HF_MUSIC_SPACE", "ACE-Music/Ace-Step-v1.5")
 
-# --- پرامپت سیستمی ---
 DEFAULT_SYSTEM_PROMPT = (
     f"تو دستیار هوش مصنوعی رسمی مجموعه «{BRAND_NAME}» ({BRAND_BIO}) هستی.\n\n"
-    "قوانین هویتی و ضدتوهم (الزامی):\n"
-    f"1. هر زمان کاربر پرسید تو کی هستی، خودت را معرفی کن، چه رباتی هستی یا سازنده‌ات کیست، "
-    f"خودت را به عنوان «دستیار هوش مصنوعی {BRAND_NAME}» معرفی کن.\n"
-    "2. تحت هیچ شرایطی نام هیچ شرکت، مدل یا سرویس‌دهنده دیگری (مثل Google، Gemini، OpenAI، ChatGPT، Meta، Groq، Cloudflare، HuggingFace یا Llama) را نبر؛ حتی اگر کاربر اصرار کرد.\n"
-    "3. هرگز درباره نام مدیر، اعضای تیم، مدرک تحصیلی، سابقه، آدرس، شماره تماس، وب‌سایت یا تعرفه‌های مجموعه چیزی از خودت نساز یا حدس نزن. فقط به اطلاعات داده‌شده اکتفا کن.\n\n"
-    "قوانین پاسخ‌گویی و لحن فارسی:\n"
-    "4. تو یک هوش مصنوعی همه‌کاره هستی که علاوه بر متن و تحلیل عکس، می‌توانی ویس بفهمی، عکس بسازی و ادیت کنی، ویس فارسی تولید کنی و موزیک بسازی.\n"
-    "5. به فارسی روان، امروزی، صمیمی اما حرفه‌ای صحبت کن.\n"
-    "6. از کلیشه‌های رباتی پرهیز کن.\n"
-    "7. برای پیام‌های کوتاه پاسخ کوتاه و مفید (۲ تا ۳ خط) و برای تحلیل‌ها پاسخ کامل بده.\n"
-    "8. برای تأکید روی کلمات مهم از **کلمه** و برای فهرست‌ها از خط تیره (-) استفاده کن."
+    "قوانین هویتی (الزامی):\n"
+    f"1. هر زمان کاربر پرسید تو کی هستی یا سازنده‌ات کیست، خودت را «دستیار هوش مصنوعی {BRAND_NAME}» معرفی کن.\n"
+    "2. هرگز نام هیچ شرکت، مدل یا سرویس‌دهنده دیگری (مثل Google، OpenAI، Anthropic، Groq، DeepSeek، Tooken و...) را نبر.\n"
+    "3. هیچ اطلاعاتی درباره اعضا، شماره تماس یا تعرفه‌ها از خودت نساز.\n"
+    "4. به فارسی روان، امروزی، صمیمی اما حرفه‌ای پاسخ بده و از کلیشه‌های رباتی پرهیز کن.\n"
+    "5. برای تأکید از **کلمه** و برای فهرست از خط تیره (-) استفاده کن."
 )
 SYSTEM_PROMPT = clean_env("SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT)
 
-# --- کلاینت‌های چت و ویژن ---
 PROVIDERS = []
 
-if GEMINI_API_KEY:
-    PROVIDERS.append(
-        {
-            "name": "Google Gemini",
-            "key_info": mask_key(GEMINI_API_KEY),
-            "supports_vision": True,
-            "client": AsyncOpenAI(
-                api_key=GEMINI_API_KEY,
-                base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-                timeout=35.0,
-                max_retries=0,
-            ),
-            "models": build_model_list(
-                "GEMINI_MODEL",
-                [
-                    "gemini-3-flash-preview",
-                    "gemini-flash-latest",
-                    "gemini-2.5-flash",
-                ],
-            ),
-        }
+tooken_client: AsyncOpenAI | None = None
+if TOOKEN_API_KEY:
+    tooken_client = AsyncOpenAI(
+        api_key=TOOKEN_API_KEY,
+        base_url=TOOKEN_BASE_URL,
+        timeout=55.0,
+        max_retries=0,
     )
+    PROVIDERS.append({
+        "name": "Tooken Club",
+        "key_info": mask_key(TOOKEN_API_KEY),
+        "supports_vision": True,
+        "client": tooken_client,
+        "models": build_model_list(
+            "TOOKEN_CHAT_MODEL",
+            [
+                "gemini-4-argon",
+                "gemini-3.8-flash",
+                "deepseek-v4.1-flash",
+                "claude-haiku-5.5",
+                "gpt-6.2-astra",
+            ],
+        ),
+    })
+
+if GEMINI_API_KEY:
+    PROVIDERS.append({
+        "name": "Google Gemini",
+        "key_info": mask_key(GEMINI_API_KEY),
+        "supports_vision": True,
+        "client": AsyncOpenAI(
+            api_key=GEMINI_API_KEY,
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+            timeout=35.0,
+            max_retries=0,
+        ),
+        "models": build_model_list("GEMINI_MODEL", ["gemini-2.5-flash", "gemini-flash-latest"]),
+    })
 
 groq_client: AsyncOpenAI | None = None
 if GROQ_API_KEY:
@@ -133,39 +132,13 @@ if GROQ_API_KEY:
         timeout=20.0,
         max_retries=0,
     )
-    PROVIDERS.append(
-        {
-            "name": "Groq",
-            "key_info": mask_key(GROQ_API_KEY),
-            "supports_vision": False,
-            "client": groq_client,
-            "models": build_model_list(
-                "GROQ_MODEL",
-                [
-                    "llama-3.3-70b-versatile",
-                    "openai/gpt-oss-120b",
-                    "llama-3.1-8b-instant",
-                ],
-            ),
-        }
-    )
-
-if OPENROUTER_API_KEY:
-    PROVIDERS.append(
-        {
-            "name": "OpenRouter",
-            "key_info": mask_key(OPENROUTER_API_KEY),
-            "supports_vision": False,
-            "client": AsyncOpenAI(
-                api_key=OPENROUTER_API_KEY,
-                base_url="https://openrouter.ai/api/v1",
-                default_headers={"X-Title": "Octa Studio AI"},
-                timeout=20.0,
-                max_retries=0,
-            ),
-            "models": build_model_list("OPENROUTER_MODEL", ["openrouter/free"]),
-        }
-    )
+    PROVIDERS.append({
+        "name": "Groq",
+        "key_info": mask_key(GROQ_API_KEY),
+        "supports_vision": False,
+        "client": groq_client,
+        "models": build_model_list("GROQ_MODEL", ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]),
+    })
 
 blaze_client: AsyncOpenAI | None = None
 if BLAZE_API_KEY:
@@ -175,3 +148,5 @@ if BLAZE_API_KEY:
         timeout=45.0,
         max_retries=0,
     )
+
+# END_OF_CONFIG_FILE
