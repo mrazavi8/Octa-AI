@@ -10,8 +10,12 @@ from services.media import enhance_prompt_to_english
 
 logger = logging.getLogger(__name__)
 
-COOLDOWN_SECONDS = 3600  # یک ساعت استراحت برای توکنی که سهمیه ZeroGPU آن تمام شود
+COOLDOWN_SECONDS = 3600
 AUDIO_EXTS = (".wav", ".mp3", ".flac", ".ogg", ".m4a")
+
+
+class _SpaceUnavailableError(RuntimeError):
+    """خطای سطح Space (نباید روی بقیه اکانت‌ها تکرار شود)"""
 
 
 def _load_tokens() -> list[str]:
@@ -41,7 +45,6 @@ _cooldowns: dict[str, float] = {}
 
 
 def get_music_pool_status() -> str:
-    """گزارش وضعیت اکانت‌های Hugging Face برای نمایش در دستور /debug"""
     if not HF_TOKEN_POOL:
         return "❌ هیچ توکنی در HF_TOKENS تعریف نشده"
     now = time.monotonic()
@@ -51,7 +54,6 @@ def get_music_pool_status() -> str:
 
 
 def _get_ordered_tokens() -> list[tuple[int, str]]:
-    """انتخاب چرخشی (Round-Robin) توکن‌های سالم بدون Cooldown"""
     global _rr_index
     if not HF_TOKEN_POOL:
         return []
@@ -59,14 +61,11 @@ def _get_ordered_tokens() -> list[tuple[int, str]]:
     n = len(HF_TOKEN_POOL)
     start = _rr_index % n
     _rr_index = (_rr_index + 1) % n
-
-    ordered = []
-    for offset in range(n):
-        idx = (start + offset) % n
-        tok = HF_TOKEN_POOL[idx]
-        if _cooldowns.get(tok, 0) <= now:
-            ordered.append((idx + 1, tok))
-    return ordered
+    return [
+        (((start + i) % n) + 1, HF_TOKEN_POOL[(start + i) % n])
+        for i in range(n)
+        if _cooldowns.get(HF_TOKEN_POOL[(start + i) % n], 0) <= now
+    ]
 
 
 def _is_quota_error(err_text: str) -> bool:
@@ -74,63 +73,108 @@ def _is_quota_error(err_text: str) -> bool:
     return any(k in low for k in ("quota", "zerogpu", "429", "rate limit", "exceeded", "too many"))
 
 
-def _pick_endpoint(api_info: dict) -> tuple[str, list[dict]]:
-    named = api_info.get("named_endpoints") or {}
-    if HF_MUSIC_API_NAME and HF_MUSIC_API_NAME in named:
-        return HF_MUSIC_API_NAME, named[HF_MUSIC_API_NAME].get("parameters", [])
+def _score_endpoint(meta: dict, ep_name: str = "") -> int:
+    params = meta.get("parameters") or []
+    returns = meta.get("returns") or []
+    score = 0
+    en = ep_name.lower()
 
-    best_ep, best_params, best_score = "", [], -1
-    for ep_name, meta in named.items():
-        params = meta.get("parameters", [])
-        score = 0
-        en = ep_name.lower()
-        if any(w in en for w in ("gen", "create", "music", "song", "flash", "compose", "call")):
-            score += 3
-        for p in params:
-            key = f"{p.get('parameter_name', '')} {p.get('label', '')}".lower()
-            if any(w in key for w in ("prompt", "caption", "desc", "style", "tag")):
-                score += 4
-            if "lyric" in key:
-                score += 3
-            if any(w in key for w in ("duration", "length", "sec")):
-                score += 2
-        if score > best_score:
-            best_ep, best_params, best_score = ep_name, params, score
+    if any(w in en for w in ("clear", "reset", "stop", "cancel", "example", "load", "tab", "toggle")):
+        score -= 10
+    if any(w in en for w in ("gen", "create", "music", "song", "flash", "compose", "run", "call", "predict")):
+        score += 3
 
-    if not best_ep:
-        raise RuntimeError("No valid Gradio endpoint found on Space")
-    return best_ep, best_params
+    for r in returns:
+        r_info = f"{r.get('component', '')} {r.get('label', '')}".lower()
+        if "audio" in r_info:
+            score += 8
+        elif "file" in r_info:
+            score += 2
 
-
-def _build_kwargs(params: list[dict], prompt: str, lyrics: str, duration: int) -> dict:
-    kwargs: dict = {}
-    prompt_filled = False
     for p in params:
-        pname = p.get("parameter_name")
-        if not pname:
-            continue
-        key = f"{pname} {p.get('label', '')}".lower()
-        ptype = str((p.get("python_type") or {}).get("type", "")).lower()
+        key = f"{p.get('parameter_name') or ''} {p.get('label') or ''} {p.get('component') or ''}".lower()
+        if any(w in key for w in ("prompt", "caption", "desc", "style", "tag", "text")):
+            score += 4
+        if "lyric" in key:
+            score += 3
+        if any(w in key for w in ("duration", "length", "sec")):
+            score += 2
 
-        if not prompt_filled and any(w in key for w in ("prompt", "caption", "desc", "style", "tag")):
-            kwargs[pname] = prompt
-            prompt_filled = True
-        elif "lyric" in key:
-            kwargs[pname] = lyrics or ""
-        elif any(w in key for w in ("duration", "length", "sec")) and any(t in ptype for t in ("int", "float", "number")):
-            kwargs[pname] = float(duration) if "float" in ptype else int(duration)
-        elif "instrumental" in key and "bool" in ptype:
-            kwargs[pname] = not bool(lyrics)
-        elif not p.get("parameter_has_default"):
-            if "str" in ptype:
-                kwargs[pname] = ""
-            elif "bool" in ptype:
-                kwargs[pname] = False
-            elif "int" in ptype or "float" in ptype:
-                kwargs[pname] = 0
-            else:
-                kwargs[pname] = None
-    return kwargs
+    return score
+
+
+def _pick_endpoint(api_info: dict, space_id: str) -> tuple[str, str | int, list[dict]]:
+    named = api_info.get("named_endpoints") or {}
+    unnamed = api_info.get("unnamed_endpoints") or {}
+
+    if HF_MUSIC_API_NAME:
+        if HF_MUSIC_API_NAME in named:
+            return "api_name", HF_MUSIC_API_NAME, named[HF_MUSIC_API_NAME].get("parameters", [])
+        if HF_MUSIC_API_NAME.isdigit() and int(HF_MUSIC_API_NAME) in unnamed:
+            idx = int(HF_MUSIC_API_NAME)
+            return "fn_index", idx, unnamed[idx].get("parameters", [])
+
+    candidates: list[tuple[int, str, str | int, list[dict]]] = []
+    for ep_name, meta in named.items():
+        sc = _score_endpoint(meta, str(ep_name)) + 1
+        candidates.append((sc, "api_name", ep_name, meta.get("parameters", [])))
+    for fn_idx, meta in unnamed.items():
+        sc = _score_endpoint(meta, "")
+        candidates.append((sc, "fn_index", int(fn_idx), meta.get("parameters", [])))
+
+    if not candidates:
+        raise _SpaceUnavailableError(f"{space_id.split('/')[-1]}: API closed/empty")
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    _, mode, ident, params = candidates[0]
+    logger.info("Selected endpoint on %s -> %s=%s (score=%d)", space_id, mode, ident, candidates[0][0])
+    return mode, ident, params
+
+
+def _value_for_param(p: dict, prompt: str, lyrics: str, duration: int, prompt_done: bool) -> tuple[object, bool]:
+    key = f"{p.get('parameter_name') or ''} {p.get('label') or ''}".lower()
+    comp = str(p.get("component") or "").lower()
+    ptype = str((p.get("python_type") or {}).get("type", "")).lower()
+
+    if not prompt_done and any(w in key for w in ("prompt", "caption", "desc", "style", "tag")):
+        return prompt, True
+    if "lyric" in key:
+        return lyrics or "", prompt_done
+    if any(w in key for w in ("duration", "length", "sec")) and any(t in ptype for t in ("int", "float", "number")):
+        return (float(duration) if "float" in ptype else int(duration)), prompt_done
+    if "instrumental" in key and "bool" in ptype:
+        return (not bool(lyrics)), prompt_done
+    if not prompt_done and "textbox" in comp and not p.get("parameter_has_default"):
+        return prompt, True
+
+    if p.get("parameter_has_default"):
+        return p.get("parameter_default"), prompt_done
+    if "str" in ptype:
+        return "", prompt_done
+    if "bool" in ptype:
+        return False, prompt_done
+    if "int" in ptype or "float" in ptype:
+        return 0, prompt_done
+    return None, prompt_done
+
+
+def _run_predict(client: Client, mode: str, ident: str | int, params: list[dict], prompt: str, lyrics: str, duration: int):
+    args: list = []
+    kwargs: dict = {}
+    prompt_done = False
+
+    for p in params:
+        val, prompt_done = _value_for_param(p, prompt, lyrics, duration, prompt_done)
+        args.append(val)
+        pname = p.get("parameter_name")
+        if pname:
+            kwargs[pname] = val
+
+    if mode == "api_name":
+        if len(kwargs) == len(params):
+            return client.predict(**kwargs, api_name=ident)
+        return client.predict(*args, api_name=ident)
+    return client.predict(*args, fn_index=int(ident))
 
 
 def _extract_audio(obj, token: str) -> tuple[bytes, str] | None:
@@ -176,6 +220,7 @@ def _sync_generate_flash(prompt: str, lyrics: str, duration: int) -> tuple[bytes
 
     errors: list[str] = []
     for space_id in HF_SPACES:
+        short_sp = space_id.split("/")[-1]
         for acc_num, tok in tokens:
             if _cooldowns.get(tok, 0) > time.monotonic():
                 continue
@@ -185,32 +230,39 @@ def _sync_generate_flash(prompt: str, lyrics: str, duration: int) -> tuple[bytes
                 except TypeError:
                     client = Client(space_id, hf_token=tok)
 
-                api_info = client.view_api(return_format="dict")
-                ep_name, params = _pick_endpoint(api_info)
-                kwargs = _build_kwargs(params, prompt, lyrics, duration)
-                res = client.predict(**kwargs, api_name=ep_name)
+                try:
+                    api_info = client.view_api(all_endpoints=True, return_format="dict")
+                except TypeError:
+                    api_info = client.view_api(return_format="dict")
+
+                mode, ident, params = _pick_endpoint(api_info, space_id)
+                res = _run_predict(client, mode, ident, params, prompt, lyrics, duration)
 
                 found = _extract_audio(res, tok)
                 if found:
                     audio_bytes, ext = found
-                    return audio_bytes, ext, f"{space_id} (Acc #{acc_num})"
-                raise RuntimeError("خروجی صوتی در پاسخ Space یافت نشد")
+                    return audio_bytes, ext, f"{short_sp} (Acc #{acc_num})"
+                raise RuntimeError("No audio in output")
+
+            except _SpaceUnavailableError as exc:
+                logger.warning("Space skipped [%s]: %s", space_id, exc)
+                errors.append(str(exc))
+                break  # بلافاصله برو سراغ Space بعدی
             except Exception as exc:
                 err_s = str(exc)
-                logger.warning("Music fail [%s | Acc #%d]: %s", space_id, acc_num, err_s[:160])
-                errors.append(f"Acc#{acc_num}: {err_s[:70]}")
+                logger.warning("Music fail [%s | Acc #%d]: %s", space_id, acc_num, err_s[:180])
+                errors.append(f"{short_sp}#A{acc_num}: {err_s[:55]}")
                 if _is_quota_error(err_s):
                     _cooldowns[tok] = time.monotonic() + COOLDOWN_SECONDS
-                    continue  # بلافاصله اکانت بعدی را امتحان کن
-                if "404" in err_s or "RepositoryNotFound" in err_s or "not found" in err_s.lower():
-                    break  # این Space مشکل دارد؛ برو سراغ Space بعدی
+                    continue
+                if any(k in err_s.lower() for k in ("404", "repositorynotfound", "not found", "sleeping", "paused")):
+                    break
                 continue
 
     raise RuntimeError(f"ساخت موزیک ناموفق بود ({' | '.join(errors[-3:])[:160]})")
 
 
 async def generate_music(user_prompt: str, style_tags: str = "", lyrics: str = "") -> tuple[bytes, str, str, str]:
-    """تولید موزیک با ACE-Music-V1-Flash؛ خروجی: (بایت صوت، پسوند، توصیف سبک، اطلاعات سرور)"""
     desc = style_tags.strip() or await enhance_prompt_to_english(
         f"Write a rich English music description (genre, mood, instruments, tempo BPM, studio quality) for: {user_prompt}"
     )
