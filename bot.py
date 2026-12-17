@@ -19,7 +19,7 @@ from openai import (
 )
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.constants import ChatAction, ParseMode
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, NetworkError, TelegramError, TimedOut
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
@@ -108,6 +108,32 @@ def refund_quota(user_id: int, feature: str) -> None:
         daily_usage[key] -= 1
 
 
+async def _tg_retry(coro_factory, retries: int = 3):
+    """تلاش مجدد خودکار در صورت خطای موقت شبکه یا Timeout با تلگرام"""
+    last_exc = None
+    for attempt in range(retries):
+        try:
+            return await coro_factory()
+        except (NetworkError, TimedOut) as exc:
+            last_exc = exc
+            logger.warning(
+                "خطای موقت ارتباط با تلگرام (تلاش %d از %d): %s",
+                attempt + 1,
+                retries,
+                exc,
+            )
+            if attempt < retries - 1:
+                await asyncio.sleep(1.5 * (attempt + 1))
+    raise last_exc
+
+
+async def _safe_status(msg: Message, text: str) -> None:
+    try:
+        await msg.edit_text(text)
+    except TelegramError:
+        pass
+
+
 async def _safe_delete(msg: Message) -> None:
     try:
         await msg.delete()
@@ -190,8 +216,11 @@ async def safe_edit_or_send(
 
         if idx == 0:
             try:
-                sent_msg = await message.edit_text(
-                    formatted, parse_mode=ParseMode.HTML, reply_markup=markup
+                sent_msg = await _tg_retry(
+                    lambda f=formatted, m=markup: message.edit_text(
+                        f, parse_mode=ParseMode.HTML, reply_markup=m
+                    ),
+                    retries=2,
                 )
             except BadRequest:
                 try:
@@ -214,11 +243,14 @@ async def safe_edit_or_send(
                     )
         else:
             try:
-                sent_msg = await update.message.reply_text(
-                    formatted,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=markup,
-                    reply_to_message_id=orig_id,
+                sent_msg = await _tg_retry(
+                    lambda f=formatted, m=markup: update.message.reply_text(
+                        f,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=m,
+                        reply_to_message_id=orig_id,
+                    ),
+                    retries=2,
                 )
             except BadRequest:
                 sent_msg = await update.message.reply_text(
@@ -257,10 +289,13 @@ def get_audio_source(msg: Message | None):
 
 
 async def download_tg_bytes(file_obj) -> bytes:
-    tg_file = await file_obj.get_file()
-    buf = io.BytesIO()
-    await tg_file.download_to_memory(out=buf)
-    return buf.getvalue()
+    async def _dl() -> bytes:
+        tg_file = await file_obj.get_file()
+        buf = io.BytesIO()
+        await tg_file.download_to_memory(out=buf)
+        return buf.getvalue()
+
+    return await _tg_retry(_dl, retries=3)
 
 
 def get_model_timeout(model: str, has_image: bool) -> float:
@@ -414,16 +449,22 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"• 🎵 <b>ساخت موزیک:</b> سبک و فضای آهنگ مورد نظرت رو بگو (سهمیه روزانه: {DAILY_MUSIC_LIMIT} آهنگ).\n\n"
         "برای شروع گفت‌وگوی تازه از /reset استفاده کن."
     )
-    await update.message.reply_text(
-        welcome_text, parse_mode=ParseMode.HTML, reply_to_message_id=update.message.message_id
+    await _tg_retry(
+        lambda: update.message.reply_text(
+            welcome_text,
+            parse_mode=ParseMode.HTML,
+            reply_to_message_id=update.message.message_id,
+        )
     )
 
 
 async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_histories[update.effective_user.id].clear()
-    await update.message.reply_text(
-        "حافظه گفت‌وگو پاک شد. بفرما، از کجا شروع کنیم؟",
-        reply_to_message_id=update.message.message_id,
+    await _tg_retry(
+        lambda: update.message.reply_text(
+            "حافظه گفت‌وگو پاک شد. بفرما، از کجا شروع کنیم؟",
+            reply_to_message_id=update.message.message_id,
+        )
     )
 
 
@@ -460,15 +501,22 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"<b>آخرین پاسخ موفق:</b>\n{html.escape(last_success_info)}\n\n"
         f"<b>آخرین خطاها:</b>\n<code>{html.escape(errors_text)}</code>"
     )
-    await update.message.reply_text(
-        msg, parse_mode=ParseMode.HTML, reply_to_message_id=update.message.message_id
+    await _tg_retry(
+        lambda: update.message.reply_text(
+            msg,
+            parse_mode=ParseMode.HTML,
+            reply_to_message_id=update.message.message_id,
+        )
     )
 
 
 async def tts_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     global last_success_info
     query = update.callback_query
-    await query.answer("در حال تولید ویس فارسی... 🎙")
+    try:
+        await query.answer("در حال تولید ویس فارسی... 🎙")
+    except TelegramError:
+        pass
 
     key = (query.message.chat_id, query.message.message_id)
     text = tts_reply_cache.get(key) or (query.message.text or "")
@@ -484,18 +532,24 @@ async def tts_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYP
             pass
         ogg_bytes, engine = await generate_persian_voice(text, gender="female")
         last_success_info = f"TTS Button ({engine})"
-        await query.message.reply_voice(
-            voice=io.BytesIO(ogg_bytes),
-            reply_to_message_id=query.message.message_id,
-            write_timeout=60,
-            read_timeout=60,
+        await _tg_retry(
+            lambda: query.message.reply_voice(
+                voice=io.BytesIO(ogg_bytes),
+                reply_to_message_id=query.message.message_id,
+                write_timeout=60,
+                read_timeout=60,
+            ),
+            retries=3,
         )
     except Exception as exc:
         logger.error("خطا در دکمه ویس: %s", exc)
-        await query.message.reply_text(
-            "تولید ویس با خطا مواجه شد؛ لطفاً دوباره امتحان کن.",
-            reply_to_message_id=query.message.message_id,
-        )
+        try:
+            await query.message.reply_text(
+                "تولید ویس با خطا مواجه شد؛ لطفاً دوباره امتحان کن.",
+                reply_to_message_id=query.message.message_id,
+            )
+        except TelegramError:
+            pass
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -535,7 +589,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     current_text = (msg.text or msg.caption or "").strip()
     is_forwarded = getattr(msg, "forward_origin", None) is not None
 
-    status_message = await msg.reply_text("⏳", reply_to_message_id=msg.message_id)
+    status_message = await _tg_retry(
+        lambda: msg.reply_text("⏳", reply_to_message_id=msg.message_id),
+        retries=3,
+    )
 
     try:
         if audio_obj:
@@ -543,7 +600,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
             except Exception:
                 pass
-            await status_message.edit_text("🎧 در حال گوش دادن به ویس...")
+            await _safe_status(status_message, "🎧 در حال گوش دادن به ویس...")
             raw_audio = await download_tg_bytes(audio_obj)
             transcribed = await transcribe_voice(raw_audio, audio_fname, audio_mime)
             current_text = f"{current_text}\n{transcribed}".strip() if current_text else transcribed
@@ -561,9 +618,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if intent == "generate_image":
             ok, left = check_and_increment_quota(user_id, "image", DAILY_IMAGE_LIMIT)
             if not ok:
-                await status_message.edit_text(
+                await _safe_status(
+                    status_message,
                     f"⚠️ سهمیه روزانه تولید عکس شما ({DAILY_IMAGE_LIMIT} عدد) تمام شده است.\n"
-                    "فردا بعد از ساعت ۰۰:۰۰ به وقت تهران سهمیه شما شارژ می‌شود."
+                    "فردا بعد از ساعت ۰۰:۰۰ به وقت تهران سهمیه شما شارژ می‌شود.",
                 )
                 return
             try:
@@ -571,15 +629,18 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
                 except Exception:
                     pass
-                await status_message.edit_text("🎨 در حال طراحی تصویر شما...")
+                await _safe_status(status_message, "🎨 در حال طراحی تصویر شما...")
                 img_out, _, engine = await generate_image(payload)
                 last_success_info = f"Image Gen ({engine})"
-                await msg.reply_photo(
-                    photo=io.BytesIO(img_out),
-                    caption=f"✨ تصویر آماده شد! ({BRAND_NAME})",
-                    reply_to_message_id=msg.message_id,
-                    write_timeout=90,
-                    read_timeout=60,
+                await _tg_retry(
+                    lambda: msg.reply_photo(
+                        photo=io.BytesIO(img_out),
+                        caption=f"✨ تصویر آماده شد! ({BRAND_NAME})",
+                        reply_to_message_id=msg.message_id,
+                        write_timeout=90,
+                        read_timeout=60,
+                    ),
+                    retries=3,
                 )
                 await _safe_delete(status_message)
             except Exception:
@@ -591,9 +652,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if intent == "edit_image" and img_bytes_list:
             ok, left = check_and_increment_quota(user_id, "image", DAILY_IMAGE_LIMIT)
             if not ok:
-                await status_message.edit_text(
+                await _safe_status(
+                    status_message,
                     f"⚠️ سهمیه روزانه پردازش تصویر شما ({DAILY_IMAGE_LIMIT} عدد) تمام شده است.\n"
-                    "فردا بعد از ساعت ۰۰:۰۰ به وقت تهران سهمیه شما شارژ می‌شود."
+                    "فردا بعد از ساعت ۰۰:۰۰ به وقت تهران سهمیه شما شارژ می‌شود.",
                 )
                 return
             try:
@@ -601,15 +663,18 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
                 except Exception:
                     pass
-                await status_message.edit_text("🪄 در حال ویرایش تصویر...")
+                await _safe_status(status_message, "🪄 در حال ویرایش تصویر...")
                 img_out, _, engine = await edit_image(payload, img_bytes_list)
                 last_success_info = f"Image Edit ({engine})"
-                await msg.reply_photo(
-                    photo=io.BytesIO(img_out),
-                    caption=f"✨ ویرایش انجام شد! ({BRAND_NAME})",
-                    reply_to_message_id=msg.message_id,
-                    write_timeout=90,
-                    read_timeout=60,
+                await _tg_retry(
+                    lambda: msg.reply_photo(
+                        photo=io.BytesIO(img_out),
+                        caption=f"✨ ویرایش انجام شد! ({BRAND_NAME})",
+                        reply_to_message_id=msg.message_id,
+                        write_timeout=90,
+                        read_timeout=60,
+                    ),
+                    retries=3,
                 )
                 await _safe_delete(status_message)
             except Exception:
@@ -623,7 +688,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.RECORD_VOICE)
             except Exception:
                 pass
-            await status_message.edit_text("🎙 در حال ضبط ویس فارسی...")
+            await _safe_status(status_message, "🎙 در حال ضبط ویس فارسی...")
             if replied_text and (not payload or len(current_text) <= 35):
                 tts_text = replied_text
             else:
@@ -633,11 +698,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 tts_text, gender=route["voice_gender"]
             )
             last_success_info = f"TTS ({engine})"
-            await msg.reply_voice(
-                voice=io.BytesIO(ogg_bytes),
-                reply_to_message_id=msg.message_id,
-                write_timeout=60,
-                read_timeout=60,
+            await _tg_retry(
+                lambda: msg.reply_voice(
+                    voice=io.BytesIO(ogg_bytes),
+                    reply_to_message_id=msg.message_id,
+                    write_timeout=60,
+                    read_timeout=60,
+                ),
+                retries=3,
             )
             await _safe_delete(status_message)
             return
@@ -645,16 +713,18 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         # --- مسیر D: تولید موزیک (ACE-Music-V1-Flash با چرخش چند اکانت HF) ---
         if intent == "music":
             if user_id in active_music_users:
-                await status_message.edit_text(
-                    "⏳ یک درخواست موزیک برای شما در حال پردازش است؛ لطفاً تا پایان آن صبر کنید."
+                await _safe_status(
+                    status_message,
+                    "⏳ یک درخواست موزیک برای شما در حال پردازش است؛ لطفاً تا پایان آن صبر کنید.",
                 )
                 return
 
             ok, left = check_and_increment_quota(user_id, "music", DAILY_MUSIC_LIMIT)
             if not ok:
-                await status_message.edit_text(
+                await _safe_status(
+                    status_message,
                     f"⚠️ سهمیه روزانه ساخت موزیک شما ({DAILY_MUSIC_LIMIT} آهنگ در روز) تمام شده است.\n"
-                    "فردا بعد از ساعت ۰۰:۰۰ به وقت تهران سهمیه شما دوباره شارژ می‌شود."
+                    "فردا بعد از ساعت ۰۰:۰۰ به وقت تهران سهمیه شما دوباره شارژ می‌شود.",
                 )
                 return
 
@@ -664,22 +734,26 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.RECORD_VOICE)
                 except Exception:
                     pass
-                await status_message.edit_text(
-                    "🎵 در حال ساخت موزیک اختصاصی (حدود ۳۰ تا ۹۰ ثانیه زمان می‌برد)..."
+                await _safe_status(
+                    status_message,
+                    "🎵 در حال ساخت موزیک اختصاصی (حدود ۳۰ تا ۹۰ ثانیه زمان می‌برد)...",
                 )
                 music_bytes, ext, tags, engine_info = await generate_music(
                     payload, route["music_style"], route["lyrics"]
                 )
                 last_success_info = f"Music ({engine_info})"
                 quota_note = "" if left > 100 else f"\n🎧 سهمیه باقی‌مانده امروز شما: {left} آهنگ"
-                await msg.reply_audio(
-                    audio=io.BytesIO(music_bytes),
-                    filename=f"octa_music{ext}",
-                    title=f"موزیک اختصاصی {BRAND_NAME}",
-                    caption=f"🎵 سبک: {tags[:140]}{quota_note}",
-                    reply_to_message_id=msg.message_id,
-                    write_timeout=120,
-                    read_timeout=60,
+                await _tg_retry(
+                    lambda: msg.reply_audio(
+                        audio=io.BytesIO(music_bytes),
+                        filename=f"octa_music{ext}",
+                        title=f"موزیک اختصاصی {BRAND_NAME}",
+                        caption=f"🎵 سبک: {tags[:140]}{quota_note}",
+                        reply_to_message_id=msg.message_id,
+                        write_timeout=120,
+                        read_timeout=60,
+                    ),
+                    retries=3,
                 )
                 await _safe_delete(status_message)
             except Exception:
@@ -737,6 +811,8 @@ def main() -> None:
         ApplicationBuilder()
         .token(TELEGRAM_BOT_TOKEN)
         .concurrent_updates(True)
+        .http_version("1.1")
+        .get_updates_http_version("1.1")
         .connect_timeout(30.0)
         .read_timeout(60.0)
         .write_timeout(120.0)
