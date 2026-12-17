@@ -3,6 +3,7 @@ import base64
 import html
 import io
 import logging
+import os
 import re
 import time
 from collections import defaultdict, deque
@@ -78,10 +79,14 @@ NON_RETRY_STREAM_ERRORS = (
 )
 
 BOT_USERNAME = "@AIOctabot"
-DRAFT_STREAM_INTERVAL = 0.25  # سرعت بالای تایپ زنده در حالت sendMessageDraft
+DRAFT_STREAM_INTERVAL = 0.25
+MODEL_COOLDOWN_SECONDS = 900      # ۱۵ دقیقه استراحت برای مدل‌های تایم‌اوت یا خطادار
+AUTH_COOLDOWN_SECONDS = 3600      # ۱ ساعت استراحت برای خطای کلید/دسترسی
+CHAT_PROVIDER_ORDER = os.getenv("CHAT_PROVIDER_ORDER", "gemini,tooken,groq").strip().strip('"').strip("'")
 
 user_histories: dict[int, deque] = defaultdict(lambda: deque(maxlen=MAX_HISTORY))
 disabled_models: set[tuple[str, str]] = set()
+model_cooldowns: dict[tuple[str, str], float] = {}
 last_errors: list[str] = []
 last_success_info: str = "هنوز پاسخ موفقی ثبت نشده است."
 
@@ -89,6 +94,22 @@ active_music_users: set[int] = set()
 tts_reply_cache: dict[tuple[int, int], str] = {}
 _broadcast_running: bool = False
 _draft_http: httpx.AsyncClient | None = None
+
+
+def _get_ordered_providers() -> list[dict]:
+    """مرتب‌سازی سرویس‌های چت بر اساس متغیر CHAT_PROVIDER_ORDER در Railway"""
+    order_tokens = [t.strip().lower() for t in CHAT_PROVIDER_ORDER.split(",") if t.strip()]
+    if not order_tokens:
+        return list(PROVIDERS)
+
+    def _rank(provider: dict) -> int:
+        pname = provider["name"].lower()
+        for idx, tok in enumerate(order_tokens):
+            if tok in pname:
+                return idx
+        return len(order_tokens)
+
+    return sorted(PROVIDERS, key=_rank)
 
 
 def _get_draft_http() -> httpx.AsyncClient:
@@ -327,11 +348,12 @@ async def download_tg_bytes(file_obj) -> bytes:
     return await _tg_retry(_dl, retries=3)
 
 
-def get_model_timeout(model: str, has_image: bool) -> float:
+def get_model_timeouts(model: str, has_image: bool) -> tuple[float, float]:
+    """برگرداندن (تایم‌اوت شروع اولین کلمه، تایم‌اوت کل پاسخ)"""
     low = model.lower()
     if any(k in low for k in ("pro", "argon", "astra", "claude")):
-        return 35.0 if has_image else 22.0
-    return 22.0 if has_image else 14.0
+        return (15.0, 35.0) if has_image else (10.0, 24.0)
+    return (12.0, 25.0) if has_image else (7.0, 18.0)
 
 
 async def call_model(
@@ -343,54 +365,85 @@ async def call_model(
     chat_id: int,
     draft_id: int | None = None,
     first_token_event: asyncio.Event | None = None,
-) -> str:
-    req_timeout = get_model_timeout(model, has_image)
+) -> tuple[str, float]:
+    first_tok_timeout, req_timeout = get_model_timeouts(model, has_image)
+    ttft = 0.0
 
     async def _run_stream() -> str:
+        nonlocal ttft
         collected = ""
         last_edit = 0.0
-        stream = await client.chat.completions.create(
-            model=model,
-            messages=messages,
-            temperature=0.6,
-            stream=True,
-            timeout=req_timeout,
+        t0 = time.monotonic()
+
+        stream = await asyncio.wait_for(
+            client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=0.6,
+                stream=True,
+                timeout=req_timeout,
+            ),
+            timeout=first_tok_timeout,
         )
-        async for chunk in stream:
-            if not getattr(chunk, "choices", None):
-                continue
-            delta_obj = chunk.choices[0].delta
-            delta = getattr(delta_obj, "content", None) if delta_obj else None
-            if not delta:
-                continue
+        aiter = stream.__aiter__()
+        try:
+            while True:
+                if not collected:
+                    wait_left = first_tok_timeout - (time.monotonic() - t0)
+                    if wait_left <= 0:
+                        raise asyncio.TimeoutError(f"تایم‌اوت شروع پاسخ ({first_tok_timeout:.0f}s)")
+                    step_timeout = wait_left
+                else:
+                    step_timeout = req_timeout
 
-            if first_token_event and not first_token_event.is_set():
-                first_token_event.set()
+                try:
+                    chunk = await asyncio.wait_for(aiter.__anext__(), timeout=step_timeout)
+                except StopAsyncIteration:
+                    break
 
-            collected += delta
-            now = time.monotonic()
+                if not getattr(chunk, "choices", None):
+                    continue
+                delta_obj = chunk.choices[0].delta
+                delta = getattr(delta_obj, "content", None) if delta_obj else None
+                if not delta:
+                    continue
 
-            if draft_id is not None:
-                if (now - last_edit >= DRAFT_STREAM_INTERVAL or last_edit == 0.0) and len(collected) < 3950:
-                    await send_message_draft(chat_id, draft_id, collected.replace("**", ""))
-                    last_edit = now
-            elif status_message is not None:
-                if (
-                    len(collected) >= 12
-                    and now - last_edit >= STREAM_EDIT_INTERVAL
-                    and len(collected) < 3900
-                ):
-                    try:
-                        await status_message.edit_text(collected.replace("**", "") + " ▌")
+                if not collected:
+                    ttft = time.monotonic() - t0
+                    if first_token_event and not first_token_event.is_set():
+                        first_token_event.set()
+
+                collected += delta
+                now = time.monotonic()
+
+                if draft_id is not None:
+                    if (now - last_edit >= DRAFT_STREAM_INTERVAL or last_edit == 0.0) and len(collected) < 3950:
+                        await send_message_draft(chat_id, draft_id, collected.replace("**", ""))
                         last_edit = now
-                    except TelegramError:
-                        pass
+                elif status_message is not None:
+                    if (
+                        len(collected) >= 12
+                        and now - last_edit >= STREAM_EDIT_INTERVAL
+                        and len(collected) < 3900
+                    ):
+                        try:
+                            await status_message.edit_text(collected.replace("**", "") + " ▌")
+                            last_edit = now
+                        except TelegramError:
+                            pass
+        finally:
+            close_fn = getattr(stream, "close", None)
+            if callable(close_fn):
+                try:
+                    await close_fn()
+                except Exception:
+                    pass
         return collected
 
     try:
-        stream_result = await asyncio.wait_for(_run_stream(), timeout=req_timeout + 5.0)
+        stream_result = await asyncio.wait_for(_run_stream(), timeout=req_timeout + 10.0)
         if stream_result.strip():
-            return stream_result
+            return stream_result, ttft
     except Exception as stream_exc:
         err_str = str(stream_exc)
         if isinstance(stream_exc, NON_RETRY_STREAM_ERRORS) or any(
@@ -398,6 +451,7 @@ async def call_model(
         ):
             raise
 
+    t1 = time.monotonic()
     response = await asyncio.wait_for(
         client.chat.completions.create(
             model=model,
@@ -416,7 +470,7 @@ async def call_model(
     if content and content.strip():
         if first_token_event:
             first_token_event.set()
-        return content
+        return content, (time.monotonic() - t1)
     raise RuntimeError("پاسخ خالی از سرور دریافت شد.")
 
 
@@ -430,7 +484,8 @@ async def generate_ai_reply(
     first_token_event: asyncio.Event | None = None,
 ) -> str:
     global last_errors, last_success_info
-    if not PROVIDERS:
+    ordered = _get_ordered_providers()
+    if not ordered:
         return "⚠️ هیچ کلید API هوش مصنوعی در تنظیمات سرور تعریف نشده است."
 
     history = user_histories[user_id]
@@ -438,53 +493,80 @@ async def generate_ai_reply(
     current_errors: list[str] = []
     has_image = image_data_url is not None
 
-    for provider in PROVIDERS:
-        if has_image and not provider.get("supports_vision", False):
-            continue
+    # دور اول: فقط مدل‌های سالم و خارج از استراحت | دور دوم (فقط اگر همه در استراحت بودند): تلاش مجدد
+    for ignore_cooldown in (False, True):
+        tried_any = False
+        now = time.monotonic()
 
-        user_message = (
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt_text},
-                    {"type": "image_url", "image_url": {"url": image_data_url}},
-                ],
-            }
-            if has_image
-            else {"role": "user", "content": prompt_text}
-        )
-        messages = base_messages + [user_message]
-
-        for model in provider["models"]:
-            if (provider["name"], model) in disabled_models:
+        for provider in ordered:
+            if has_image and not provider.get("supports_vision", False):
                 continue
-            start_time = time.monotonic()
-            try:
-                reply = await call_model(
-                    provider["client"],
-                    model,
-                    messages,
-                    status_message,
-                    has_image,
-                    chat_id=chat_id,
-                    draft_id=draft_id,
-                    first_token_event=first_token_event,
-                )
-                elapsed = time.monotonic() - start_time
-                history_entry = f"[تصویر پیوست‌شده]\n{prompt_text}" if has_image else prompt_text
-                history.append({"role": "user", "content": history_entry})
-                history.append({"role": "assistant", "content": reply})
 
-                mode_tag = "Vision" if has_image else "Text"
-                last_success_info = f"{provider['name']} ({model} - {mode_tag}) در {elapsed:.2f} ثانیه"
-                last_errors = current_errors
-                return reply
-            except Exception as exc:
-                if isinstance(exc, NotFoundError) or "404" in str(exc):
-                    disabled_models.add((provider["name"], model))
-                short_err = f"{provider['name']} [{model}]: {type(exc).__name__} - {str(exc)[:160]}"
-                current_errors.append(short_err)
-                logger.warning("خطا در %s", short_err)
+            user_message = (
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt_text},
+                        {"type": "image_url", "image_url": {"url": image_data_url}},
+                    ],
+                }
+                if has_image
+                else {"role": "user", "content": prompt_text}
+            )
+            messages = base_messages + [user_message]
+
+            for model in provider["models"]:
+                mkey = (provider["name"], model)
+                if mkey in disabled_models:
+                    continue
+                if not ignore_cooldown and model_cooldowns.get(mkey, 0) > now:
+                    continue
+
+                tried_any = True
+                start_time = time.monotonic()
+                try:
+                    reply, ttft = await call_model(
+                        provider["client"],
+                        model,
+                        messages,
+                        status_message,
+                        has_image,
+                        chat_id=chat_id,
+                        draft_id=draft_id,
+                        first_token_event=first_token_event,
+                    )
+                    elapsed = time.monotonic() - start_time
+                    model_cooldowns.pop(mkey, None)
+
+                    history_entry = f"[تصویر پیوست‌شده]\n{prompt_text}" if has_image else prompt_text
+                    history.append({"role": "user", "content": history_entry})
+                    history.append({"role": "assistant", "content": reply})
+
+                    mode_tag = "Vision" if has_image else "Text"
+                    last_success_info = (
+                        f"{provider['name']} ({model} - {mode_tag}) "
+                        f"در {elapsed:.2f} ثانیه (شروع: {ttft:.2f}s)"
+                    )
+                    last_errors = current_errors
+                    return reply
+                except Exception as exc:
+                    err_s = str(exc)
+                    if isinstance(exc, NotFoundError) or "404" in err_s:
+                        disabled_models.add(mkey)
+                    elif isinstance(exc, (AuthenticationError, PermissionDeniedError)) or any(
+                        c in err_s for c in ("401", "403")
+                    ):
+                        model_cooldowns[mkey] = time.monotonic() + AUTH_COOLDOWN_SECONDS
+                    else:
+                        # استراحت ۱۵ دقیقه‌ای برای مدل‌های تایم‌اوت یا شلوغ تا پیام‌های بعدی معطل نشوند
+                        model_cooldowns[mkey] = time.monotonic() + MODEL_COOLDOWN_SECONDS
+
+                    short_err = f"{provider['name']} [{model}]: {type(exc).__name__} - {err_s[:140]}"
+                    current_errors.append(short_err)
+                    logger.warning("خطا در %s", short_err)
+
+        if tried_any:
+            break
 
     last_errors = current_errors
     return "الان سرورهای هوش مصنوعی شلوغ هستند؛ لطفاً چند ثانیه دیگر دوباره پیام بدهید."
@@ -535,12 +617,26 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         return
 
+    now = time.monotonic()
     lines = []
-    for p in PROVIDERS:
-        active = [m for m in p["models"] if (p["name"], m) not in disabled_models]
-        skipped = [m for m in p["models"] if (p["name"], m) in disabled_models]
+    for p in _get_ordered_providers():
+        active = []
+        cooling = []
+        skipped = []
+        for m in p["models"]:
+            mkey = (p["name"], m)
+            if mkey in disabled_models:
+                skipped.append(m)
+            elif model_cooldowns.get(mkey, 0) > now:
+                rem_m = max(1, int((model_cooldowns[mkey] - now + 59) // 60))
+                cooling.append(f"{m} ({rem_m}m)")
+            else:
+                active.append(m)
+
         vision_flag = "Vision ✅" if p.get("supports_vision") else "فقط متن"
         line = f"• {p['name']} ({vision_flag}) [{p['key_info']}]:\n  فعال: {', '.join(active) or 'ندارد'}"
+        if cooling:
+            line += f"\n  ⏳ استراحت موقت: {', '.join(cooling)}"
         if skipped:
             line += f"\n  حذف‌شده (404): {', '.join(skipped)}"
         lines.append(line)
@@ -554,7 +650,7 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     errors_text = "\n".join(f"• {e}" for e in last_errors[-6:]) if last_errors else "خطایی ثبت نشده است."
 
     msg = (
-        f"<b>سرویس‌های چت و ویژن:</b>\n{html.escape(provider_summary)}\n\n"
+        f"<b>سرویس‌های چت و ویژن (به ترتیب اولویت):</b>\n{html.escape(provider_summary)}\n\n"
         f"<b>سرویس‌های چندرسانه‌ای:</b>\n"
         f"• Cloudflare Image/Edit: {cf_status}\n"
         f"• BlazeAPI Failover: {blaze_status}\n"
@@ -743,7 +839,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     chat_id = update.effective_chat.id
     is_private = update.effective_chat.type == "private"
 
-    # اجرای بدون تأخیر در پس‌زمینه
     _fire_and_forget(register_user(user_id))
     _fire_and_forget(context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING))
 
@@ -970,7 +1065,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             b64_img = base64.b64encode(img_bytes_list[0]).decode("utf-8")
             image_data_url = f"data:{img_mime};base64,{b64_img}"
 
-        # اگر از مرحله ویس پیام وضعیت داشتیم، پاکش می‌کنیم تا حباب درخشان Draft تمیز نمایش داده شود
         if is_private and status_message is not None:
             await _safe_delete(status_message)
             status_message = None
@@ -1003,7 +1097,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
                 thinking_task = asyncio.create_task(_thinking_ticker())
 
-        # پشتیبان خودکار برای گروه‌ها یا در صورت عدم پشتیبانی از Draft
         if draft_id is None and status_message is None:
             await _ensure_status("⏳")
 
