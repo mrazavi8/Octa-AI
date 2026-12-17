@@ -64,8 +64,8 @@ BLAZE_API_KEY = clean_api_key("BLAZE_API_KEY")
 
 # --- مدل‌های چندرسانه‌ای ---
 GROQ_STT_MODEL = clean_env("GROQ_STT_MODEL", "whisper-large-v3-turbo")
-GROQ_ROUTER_MODEL = clean_env("GROQ_ROUTER_MODEL", "llama-3.3-70b-versatile")
-GEMINI_AUDIO_MODEL = clean_env("GEMINI_AUDIO_MODEL", "gemini-2.5-flash")
+GROQ_ROUTER_MODEL = clean_env("GROQ_ROUTER_MODEL", "openai/gpt-oss-20b")
+GEMINI_AUDIO_MODEL = clean_env("GEMINI_AUDIO_MODEL", "gemini-flash-latest")
 GEMINI_TTS_MODEL = clean_env("GEMINI_TTS_MODEL", "gemini-2.5-flash-preview-tts")
 CF_TXT2IMG_MODEL = clean_env("CF_TXT2IMG_MODEL", "@cf/black-forest-labs/flux-1-schnell")
 CF_IMG2IMG_MODEL = clean_env("CF_IMG2IMG_MODEL", "@cf/black-forest-labs/flux-2-dev")
@@ -121,7 +121,7 @@ if GEMINI_API_KEY:
             timeout=35.0,
             max_retries=0,
         ),
-        "models": build_model_list("GEMINI_MODEL", ["gemini-2.5-flash", "gemini-flash-latest"]),
+        "models": build_model_list("GEMINI_MODEL", ["gemini-flash-latest", "gemini-2.5-flash"]),
     })
 
 groq_client: AsyncOpenAI | None = None
@@ -137,7 +137,14 @@ if GROQ_API_KEY:
         "key_info": mask_key(GROQ_API_KEY),
         "supports_vision": False,
         "client": groq_client,
-        "models": build_model_list("GROQ_MODEL", ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]),
+        "models": build_model_list(
+            "GROQ_MODEL",
+            [
+                "qwen/qwen3.8-27b",
+                "openai/gpt-oss-20b",
+                "openai/gpt-oss-120b",
+            ],
+        ),
     })
 
 blaze_client: AsyncOpenAI | None = None
