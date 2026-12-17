@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import json
 import logging
 import os
 import time
@@ -15,7 +17,7 @@ AUDIO_EXTS = (".wav", ".mp3", ".flac", ".ogg", ".m4a")
 
 
 class _SpaceUnavailableError(RuntimeError):
-    """خطای سطح Space (نباید روی بقیه اکانت‌ها تکرار شود)"""
+    pass
 
 
 def _load_tokens() -> list[str]:
@@ -28,10 +30,7 @@ def _load_tokens() -> list[str]:
 
 
 def _load_spaces() -> list[str]:
-    raw = clean_env(
-        "HF_MUSIC_SPACES",
-        "ACE-Music/ACE-Music-V1-Flash,akhaliq/flash-demo,directedbykobyperez/ACE-Music-V1-Flash-Create",
-    )
+    raw = clean_env("HF_MUSIC_SPACES", "ACE-Music/ACE-Music-V1-Flash,akhaliq/flash-demo")
     return [s.strip() for s in raw.split(",") if s.strip()]
 
 
@@ -49,8 +48,7 @@ def get_music_pool_status() -> str:
         return "❌ هیچ توکنی در HF_TOKENS تعریف نشده"
     now = time.monotonic()
     ready = sum(1 for t in HF_TOKEN_POOL if _cooldowns.get(t, 0) <= now)
-    cooling = len(HF_TOKEN_POOL) - ready
-    return f"✅ {ready} اکانت آماده | ⏳ {cooling} در استراحت (کل: {len(HF_TOKEN_POOL)})"
+    return f"✅ {ready} اکانت آماده | ⏳ {len(HF_TOKEN_POOL) - ready} در استراحت (کل: {len(HF_TOKEN_POOL)})"
 
 
 def _get_ordered_tokens() -> list[tuple[int, str]]:
@@ -73,144 +71,246 @@ def _is_quota_error(err_text: str) -> bool:
     return any(k in low for k in ("quota", "zerogpu", "429", "rate limit", "exceeded", "too many"))
 
 
+def _detect_audio_ext(data: bytes) -> str | None:
+    if len(data) < 12:
+        return None
+    if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return ".wav"
+    if data[:3] == b"ID3" or (data[0] == 0xFF and (data[1] & 0xE0) == 0xE0):
+        return ".mp3"
+    if data[:4] == b"fLaC":
+        return ".flac"
+    if data[:4] == b"OggS":
+        return ".ogg"
+    if data[4:8] == b"ftyp":
+        return ".m4a"
+    return None
+
+
+def _try_decode_b64(s: str) -> tuple[bytes, str] | None:
+    low = s.lower()
+    if low.startswith("data:audio/") and ";base64," in s:
+        header, payload = s.split(";base64,", 1)
+        try:
+            raw = base64.b64decode(payload)
+            ext = _detect_audio_ext(raw) or (".mp3" if "mpeg" in header or "mp3" in header else ".wav")
+            if len(raw) > 1024:
+                return raw, ext
+        except Exception:
+            return None
+    if len(s) > 512 and " " not in s[:64] and "\n" not in s[:64]:
+        try:
+            head = base64.b64decode(s[:64] + "===")
+            ext = _detect_audio_ext(head)
+            if ext:
+                raw = base64.b64decode(s)
+                if len(raw) > 1024:
+                    return raw, ext
+        except Exception:
+            return None
+    return None
+
+
+def _extract_audio(obj, token: str, base_url: str) -> tuple[bytes, str] | None:
+    if isinstance(obj, bytes) and len(obj) > 1024:
+        ext = _detect_audio_ext(obj)
+        if ext:
+            return obj, ext
+        return None
+
+    if isinstance(obj, str):
+        s = obj.strip()
+        if not s:
+            return None
+        if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
+            try:
+                return _extract_audio(json.loads(s), token, base_url)
+            except Exception:
+                pass
+
+        b64_hit = _try_decode_b64(s)
+        if b64_hit:
+            return b64_hit
+
+        if len(s) < 512:
+            try:
+                if os.path.isfile(s):
+                    with open(s, "rb") as f:
+                        raw = f.read()
+                    ext = _detect_audio_ext(raw) or (os.path.splitext(s.lower())[1] if s.lower().endswith(AUDIO_EXTS) else None)
+                    if ext and len(raw) > 1024:
+                        try:
+                            os.remove(s)
+                        except OSError:
+                            pass
+                        return raw, ext
+            except OSError:
+                pass
+
+        low = s.lower()
+        is_rel = s.startswith(("/gradio_api/file=", "/file=", "/media/", "/audio/"))
+        is_abs = s.startswith(("http://", "https://")) and any(
+            k in low for k in (AUDIO_EXTS + ("/file=", "audio", "download", ".hf.space"))
+        )
+        if is_rel or is_abs:
+            url = f"{base_url.rstrip('/')}{s}" if is_rel else s
+            try:
+                r = httpx.get(url, headers={"Authorization": f"Bearer {token}"}, timeout=60.0, follow_redirects=True)
+                if r.status_code == 200 and len(r.content) > 2048:
+                    ext = _detect_audio_ext(r.content) or next((e for e in AUDIO_EXTS if e in low), None)
+                    ctype = r.headers.get("content-type", "").lower()
+                    if ext or ctype.startswith("audio/"):
+                        return r.content, ext or ".wav"
+            except Exception as exc:
+                logger.warning("Audio URL fetch failed (%s): %s", url[:80], exc)
+        return None
+
+    if isinstance(obj, dict):
+        priority = ("audio", "audio_url", "audio_base64", "audio_b64", "wav", "mp3", "file", "path", "url", "data", "value")
+        for k in priority:
+            if k in obj:
+                hit = _extract_audio(obj[k], token, base_url)
+                if hit:
+                    return hit
+        for k, v in obj.items():
+            if k not in priority:
+                hit = _extract_audio(v, token, base_url)
+                if hit:
+                    return hit
+        return None
+
+    if isinstance(obj, (list, tuple)):
+        for item in obj:
+            hit = _extract_audio(item, token, base_url)
+            if hit:
+                return hit
+    return None
+
+
 def _score_endpoint(meta: dict, ep_name: str = "") -> int:
     params = meta.get("parameters") or []
     returns = meta.get("returns") or []
     score = 0
     en = ep_name.lower()
-
     if any(w in en for w in ("clear", "reset", "stop", "cancel", "example", "load", "tab", "toggle")):
         score -= 10
-    if any(w in en for w in ("gen", "create", "music", "song", "flash", "compose", "run", "call", "predict")):
-        score += 3
-
+    if any(w in en for w in ("studio", "gen", "create", "music", "song", "flash", "compose", "stream")):
+        score += 4
     for r in returns:
-        r_info = f"{r.get('component', '')} {r.get('label', '')}".lower()
-        if "audio" in r_info:
+        if "audio" in f"{r.get('component', '')} {r.get('label', '')}".lower():
             score += 8
-        elif "file" in r_info:
-            score += 2
-
     for p in params:
-        key = f"{p.get('parameter_name') or ''} {p.get('label') or ''} {p.get('component') or ''}".lower()
-        if any(w in key for w in ("prompt", "caption", "desc", "style", "tag", "text")):
+        key = f"{p.get('parameter_name') or ''} {p.get('label') or ''}".lower()
+        if any(w in key for w in ("prompt", "caption", "desc", "style", "tag")):
             score += 4
         if "lyric" in key:
             score += 3
         if any(w in key for w in ("duration", "length", "sec")):
             score += 2
-
     return score
 
 
 def _pick_endpoint(api_info: dict, space_id: str) -> tuple[str, str | int, list[dict]]:
     named = api_info.get("named_endpoints") or {}
     unnamed = api_info.get("unnamed_endpoints") or {}
+    if HF_MUSIC_API_NAME and HF_MUSIC_API_NAME in named:
+        return "api_name", HF_MUSIC_API_NAME, named[HF_MUSIC_API_NAME].get("parameters", [])
 
-    if HF_MUSIC_API_NAME:
-        if HF_MUSIC_API_NAME in named:
-            return "api_name", HF_MUSIC_API_NAME, named[HF_MUSIC_API_NAME].get("parameters", [])
-        if HF_MUSIC_API_NAME.isdigit() and int(HF_MUSIC_API_NAME) in unnamed:
-            idx = int(HF_MUSIC_API_NAME)
-            return "fn_index", idx, unnamed[idx].get("parameters", [])
-
-    candidates: list[tuple[int, str, str | int, list[dict]]] = []
-    for ep_name, meta in named.items():
-        sc = _score_endpoint(meta, str(ep_name)) + 1
-        candidates.append((sc, "api_name", ep_name, meta.get("parameters", [])))
-    for fn_idx, meta in unnamed.items():
-        sc = _score_endpoint(meta, "")
-        candidates.append((sc, "fn_index", int(fn_idx), meta.get("parameters", [])))
-
+    candidates = [
+        (_score_endpoint(m, str(k)) + 1, "api_name", k, m.get("parameters", []))
+        for k, m in named.items()
+    ] + [
+        (_score_endpoint(m, ""), "fn_index", int(k), m.get("parameters", []))
+        for k, m in unnamed.items()
+    ]
     if not candidates:
         raise _SpaceUnavailableError(f"{space_id.split('/')[-1]}: API closed/empty")
 
     candidates.sort(key=lambda x: x[0], reverse=True)
     _, mode, ident, params = candidates[0]
-    logger.info("Selected endpoint on %s -> %s=%s (score=%d)", space_id, mode, ident, candidates[0][0])
+    logger.info("Picked %s -> %s=%s (score=%d)", space_id, mode, ident, candidates[0][0])
     return mode, ident, params
 
 
-def _value_for_param(p: dict, prompt: str, lyrics: str, duration: int, prompt_done: bool) -> tuple[object, bool]:
-    key = f"{p.get('parameter_name') or ''} {p.get('label') or ''}".lower()
-    comp = str(p.get("component") or "").lower()
-    ptype = str((p.get("python_type") or {}).get("type", "")).lower()
-
-    if not prompt_done and any(w in key for w in ("prompt", "caption", "desc", "style", "tag")):
-        return prompt, True
-    if "lyric" in key:
-        return lyrics or "", prompt_done
-    if any(w in key for w in ("duration", "length", "sec")) and any(t in ptype for t in ("int", "float", "number")):
-        return (float(duration) if "float" in ptype else int(duration)), prompt_done
-    if "instrumental" in key and "bool" in ptype:
-        return (not bool(lyrics)), prompt_done
-    if not prompt_done and "textbox" in comp and not p.get("parameter_has_default"):
-        return prompt, True
-
-    if p.get("parameter_has_default"):
-        return p.get("parameter_default"), prompt_done
-    if "str" in ptype:
-        return "", prompt_done
-    if "bool" in ptype:
-        return False, prompt_done
-    if "int" in ptype or "float" in ptype:
-        return 0, prompt_done
-    return None, prompt_done
-
-
-def _run_predict(client: Client, mode: str, ident: str | int, params: list[dict], prompt: str, lyrics: str, duration: int):
-    args: list = []
-    kwargs: dict = {}
-    prompt_done = False
-
+def _build_args(params: list[dict], prompt: str, lyrics: str, duration: int) -> tuple[list, dict]:
+    args, kwargs, prompt_done = [], {}, False
     for p in params:
-        val, prompt_done = _value_for_param(p, prompt, lyrics, duration, prompt_done)
+        pname = p.get("parameter_name") or ""
+        key = f"{pname} {p.get('label') or ''}".lower()
+        ptype = str((p.get("python_type") or {}).get("type", "")).lower()
+
+        if not prompt_done and any(w in key for w in ("prompt", "caption", "desc", "style", "tag")):
+            val, prompt_done = prompt, True
+        elif "lyric" in key:
+            val = lyrics or ""
+        elif any(w in key for w in ("duration", "length", "sec")) and any(t in ptype for t in ("int", "float", "number")):
+            val = float(duration) if "float" in ptype else int(duration)
+        elif "instrumental" in key and "bool" in ptype:
+            val = not bool(lyrics)
+        elif p.get("parameter_has_default"):
+            val = p.get("parameter_default")
+        elif "str" in ptype:
+            val = ""
+        elif "bool" in ptype:
+            val = False
+        elif "int" in ptype or "float" in ptype:
+            val = 0
+        else:
+            val = None
+
         args.append(val)
-        pname = p.get("parameter_name")
         if pname:
             kwargs[pname] = val
+    return args, kwargs
 
+
+def _collect_stream_audio(client: Client, mode: str, ident: str | int, params: list[dict], prompt: str, lyrics: str, duration: int, token: str) -> tuple[bytes, str]:
+    args, kwargs = _build_args(params, prompt, lyrics, duration)
     if mode == "api_name":
-        if len(kwargs) == len(params):
-            return client.predict(**kwargs, api_name=ident)
-        return client.predict(*args, api_name=ident)
-    return client.predict(*args, fn_index=int(ident))
+        job = client.submit(**kwargs, api_name=ident) if len(kwargs) == len(params) else client.submit(*args, api_name=ident)
+    else:
+        job = client.submit(*args, fn_index=int(ident))
 
+    base_url = str(getattr(client, "src", "") or "")
+    found: list[tuple[bytes, str]] = []
+    samples: list[str] = []
+    t0 = time.monotonic()
 
-def _extract_audio(obj, token: str) -> tuple[bytes, str] | None:
-    if isinstance(obj, str):
-        low = obj.lower()
-        if os.path.exists(obj) and low.endswith(AUDIO_EXTS):
-            ext = os.path.splitext(low)[1] or ".wav"
-            try:
-                with open(obj, "rb") as f:
-                    return f.read(), ext
-            finally:
+    try:
+        for item in job:
+            if time.monotonic() - t0 > 155:
                 try:
-                    os.remove(obj)
-                except OSError:
+                    job.cancel()
+                except Exception:
                     pass
-        if obj.startswith(("http://", "https://")) and any(e in low for e in AUDIO_EXTS):
-            r = httpx.get(obj, headers={"Authorization": f"Bearer {token}"}, timeout=60.0, follow_redirects=True)
-            if r.status_code == 200 and len(r.content) > 4096:
-                ext = next((e for e in AUDIO_EXTS if e in low), ".wav")
-                return r.content, ext
-    elif isinstance(obj, dict):
-        for k in ("path", "url", "audio", "value"):
-            if k in obj:
-                found = _extract_audio(obj[k], token)
-                if found:
-                    return found
-        for v in obj.values():
-            found = _extract_audio(v, token)
-            if found:
-                return found
-    elif isinstance(obj, (list, tuple)):
-        for item in obj:
-            found = _extract_audio(item, token)
-            if found:
-                return found
-    return None
+                break
+            hit = _extract_audio(item, token, base_url)
+            if hit:
+                found.append(hit)
+            else:
+                samples.append(repr(item)[:100])
+    except Exception:
+        if not found:
+            raise
+
+    if not found:
+        try:
+            final_res = job.result(timeout=5)
+            hit = _extract_audio(final_res, token, base_url)
+            if hit:
+                found.append(hit)
+            else:
+                samples.append(repr(final_res)[:100])
+        except Exception:
+            pass
+
+    if not found:
+        sample_str = " | ".join(samples[-2:]) if samples else "empty"
+        raise RuntimeError(f"No audio in output; got: {sample_str[:120]}")
+
+    if len(found) >= 3 and all(ext == ".mp3" for _, ext in found) and len(found[-1][0]) < len(found[0][0]) * 1.5:
+        return b"".join(b for b, _ in found), ".mp3"
+    return max(found, key=lambda x: len(x[0]))
 
 
 def _sync_generate_flash(prompt: str, lyrics: str, duration: int) -> tuple[bytes, str, str]:
@@ -236,22 +336,15 @@ def _sync_generate_flash(prompt: str, lyrics: str, duration: int) -> tuple[bytes
                     api_info = client.view_api(return_format="dict")
 
                 mode, ident, params = _pick_endpoint(api_info, space_id)
-                res = _run_predict(client, mode, ident, params, prompt, lyrics, duration)
-
-                found = _extract_audio(res, tok)
-                if found:
-                    audio_bytes, ext = found
-                    return audio_bytes, ext, f"{short_sp} (Acc #{acc_num})"
-                raise RuntimeError("No audio in output")
-
+                audio_bytes, ext = _collect_stream_audio(client, mode, ident, params, prompt, lyrics, duration, tok)
+                return audio_bytes, ext, f"{short_sp} (Acc #{acc_num})"
             except _SpaceUnavailableError as exc:
-                logger.warning("Space skipped [%s]: %s", space_id, exc)
                 errors.append(str(exc))
-                break  # بلافاصله برو سراغ Space بعدی
+                break
             except Exception as exc:
                 err_s = str(exc)
-                logger.warning("Music fail [%s | Acc #%d]: %s", space_id, acc_num, err_s[:180])
-                errors.append(f"{short_sp}#A{acc_num}: {err_s[:55]}")
+                logger.warning("Music fail [%s | Acc #%d]: %s", space_id, acc_num, err_s[:220])
+                errors.append(f"{short_sp}#A{acc_num}: {err_s[:90]}")
                 if _is_quota_error(err_s):
                     _cooldowns[tok] = time.monotonic() + COOLDOWN_SECONDS
                     continue
@@ -259,7 +352,7 @@ def _sync_generate_flash(prompt: str, lyrics: str, duration: int) -> tuple[bytes
                     break
                 continue
 
-    raise RuntimeError(f"ساخت موزیک ناموفق بود ({' | '.join(errors[-3:])[:160]})")
+    raise RuntimeError(f"ساخت موزیک ناموفق بود ({' | '.join(errors[-2:])[:170]})")
 
 
 async def generate_music(user_prompt: str, style_tags: str = "", lyrics: str = "") -> tuple[bytes, str, str, str]:
