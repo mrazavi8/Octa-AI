@@ -1,6 +1,5 @@
 import asyncio
 import base64
-import datetime
 import html
 import io
 import logging
@@ -19,7 +18,7 @@ from openai import (
 )
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.constants import ChatAction, ParseMode
-from telegram.error import BadRequest, NetworkError, TelegramError, TimedOut
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
@@ -50,6 +49,15 @@ from services.audio import generate_persian_voice, transcribe_voice
 from services.media import edit_image, generate_image
 from services.music import generate_music, get_music_pool_status
 from services.router import route_intent
+from services.storage import (
+    check_and_increment_quota,
+    get_all_users,
+    get_storage_status,
+    get_users_count,
+    refund_quota,
+    register_user,
+    remove_user,
+)
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -68,7 +76,6 @@ NON_RETRY_STREAM_ERRORS = (
     asyncio.TimeoutError,
 )
 
-TEHRAN_TZ = datetime.timezone(datetime.timedelta(hours=3, minutes=30))
 BOT_USERNAME = "@AIOctabot"
 
 user_histories: dict[int, deque] = defaultdict(lambda: deque(maxlen=MAX_HISTORY))
@@ -76,37 +83,9 @@ disabled_models: set[tuple[str, str]] = set()
 last_errors: list[str] = []
 last_success_info: str = "هنوز پاسخ موفقی ثبت نشده است."
 
-daily_usage: dict[tuple[int, str, str], int] = defaultdict(int)
 active_music_users: set[int] = set()
 tts_reply_cache: dict[tuple[int, int], str] = {}
-
-
-def _today_tehran() -> str:
-    return datetime.datetime.now(TEHRAN_TZ).date().isoformat()
-
-
-def check_and_increment_quota(user_id: int, feature: str, limit: int) -> tuple[bool, int]:
-    """بررسی و کسر سهمیه روزانه بر اساس ساعت تهران (مدیر ربات معاف است)"""
-    if ADMIN_USER_ID and user_id == ADMIN_USER_ID:
-        return True, 999
-    today = _today_tehran()
-    if len(daily_usage) > 4000:
-        for k in [k for k in daily_usage if k[2] != today]:
-            daily_usage.pop(k, None)
-    key = (user_id, feature, today)
-    if daily_usage[key] >= limit:
-        return False, 0
-    daily_usage[key] += 1
-    return True, limit - daily_usage[key]
-
-
-def refund_quota(user_id: int, feature: str) -> None:
-    """بازگرداندن سهمیه کاربر در صورت خطای سرور"""
-    if ADMIN_USER_ID and user_id == ADMIN_USER_ID:
-        return
-    key = (user_id, feature, _today_tehran())
-    if daily_usage[key] > 0:
-        daily_usage[key] -= 1
+_broadcast_running: bool = False
 
 
 async def _tg_retry(coro_factory, retries: int = 3):
@@ -438,7 +417,10 @@ async def generate_ai_reply(
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user_histories[update.effective_user.id].clear()
+    user_id = update.effective_user.id
+    user_histories[user_id].clear()
+    await register_user(user_id)
+
     welcome_text = (
         f"سلام! 👋\n"
         f"من دستیار هوش مصنوعی چندرسانه‌ای <b>{html.escape(BRAND_NAME)}</b> هستم.\n\n"
@@ -460,7 +442,9 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user_histories[update.effective_user.id].clear()
+    user_id = update.effective_user.id
+    user_histories[user_id].clear()
+    await register_user(user_id)
     await _tg_retry(
         lambda: update.message.reply_text(
             "حافظه گفت‌وگو پاک شد. بفرما، از کجا شروع کنیم؟",
@@ -491,6 +475,8 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     cf_status = "✅ فعال" if (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN) else "❌ غیرفعال"
     blaze_status = f"✅ فعال [{mask_key(BLAZE_API_KEY)}]" if BLAZE_API_KEY else "⚪ تنظیم نشده"
     hf_status = get_music_pool_status()
+    users_total = await get_users_count()
+    storage_status = get_storage_status()
     errors_text = "\n".join(f"• {e}" for e in last_errors[-6:]) if last_errors else "خطایی ثبت نشده است."
 
     msg = (
@@ -499,6 +485,9 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"• Cloudflare Image/Edit: {cf_status}\n"
         f"• BlazeAPI Failover: {blaze_status}\n"
         f"• HuggingFace Music: {html.escape(hf_status)}\n\n"
+        f"<b>دیتابیس و کاربران:</b>\n"
+        f"• وضعیت حافظه: {html.escape(storage_status)}\n"
+        f"• کل کاربران ثبت‌شده: <b>{users_total}</b> نفر\n\n"
         f"<b>آخرین پاسخ موفق:</b>\n{html.escape(last_success_info)}\n\n"
         f"<b>آخرین خطاها:</b>\n<code>{html.escape(errors_text)}</code>"
     )
@@ -511,6 +500,126 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     )
 
 
+async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """ارسال همگانی به تمام کاربران ثبت‌شده (با ریپلای روی هر نوع پیام یا متن مستقیم)"""
+    global _broadcast_running
+    msg = update.message
+    if not msg:
+        return
+
+    if not ADMIN_USER_ID:
+        await msg.reply_text(
+            "⚠️ برای امنیت ربات، ابتدا متغیر ADMIN_USER_ID را با آیدی عددی خود در Railway تنظیم کنید.",
+            reply_to_message_id=msg.message_id,
+        )
+        return
+
+    if update.effective_user.id != ADMIN_USER_ID:
+        await msg.reply_text(
+            "⛔ این دستور فقط برای مدیر ربات فعال است.",
+            reply_to_message_id=msg.message_id,
+        )
+        return
+
+    if _broadcast_running:
+        await msg.reply_text(
+            "⏳ یک ارسال همگانی هم‌اکنون در حال انجام است؛ لطفاً تا پایان آن صبر کنید.",
+            reply_to_message_id=msg.message_id,
+        )
+        return
+
+    replied = msg.reply_to_message
+    direct_text = (msg.text or "").partition(" ")[2].strip()
+    if not replied and not direct_text:
+        await msg.reply_text(
+            "📢 <b>راهنمای ارسال همگانی:</b>\n\n"
+            "• <b>روش ۱ (پیشنهادی برای عکس، موزیک نمونه یا متن فرمت‌شده):</b>\n"
+            "  پیام دلخواهتان را در ربات بفرستید، روی آن <b>ریپلای</b> کنید و بنویسید <code>/broadcast</code>\n\n"
+            "• <b>روش ۲ (متن ساده):</b>\n"
+            "  بنویسید: <code>/broadcast متن اطلاعیه شما...</code>",
+            parse_mode=ParseMode.HTML,
+            reply_to_message_id=msg.message_id,
+        )
+        return
+
+    users = await get_all_users()
+    if not users:
+        await msg.reply_text(
+            "هنوز هیچ کاربری در دیتابیس ثبت نشده است.",
+            reply_to_message_id=msg.message_id,
+        )
+        return
+
+    _broadcast_running = True
+    status_msg = await msg.reply_text(
+        f"📢 شروع ارسال همگانی برای <b>{len(users)}</b> کاربر...",
+        parse_mode=ParseMode.HTML,
+        reply_to_message_id=msg.message_id,
+    )
+
+    sent = 0
+    blocked = 0
+    failed = 0
+
+    try:
+        for idx, uid in enumerate(users, start=1):
+            for attempt in range(2):
+                try:
+                    if replied:
+                        await context.bot.copy_message(
+                            chat_id=uid,
+                            from_chat_id=msg.chat_id,
+                            message_id=replied.message_id,
+                        )
+                    else:
+                        await context.bot.send_message(
+                            chat_id=uid,
+                            text=direct_text,
+                        )
+                    sent += 1
+                    break
+                except RetryAfter as exc:
+                    wait_sec = float(getattr(exc, "retry_after", 3)) + 1.0
+                    logger.warning("Telegram flood limit: sleeping %.1fs", wait_sec)
+                    await asyncio.sleep(wait_sec)
+                except (Forbidden, BadRequest) as exc:
+                    err_low = str(exc).lower()
+                    if isinstance(exc, Forbidden) or "chat not found" in err_low or "blocked" in err_low or "deactivated" in err_low:
+                        blocked += 1
+                        await remove_user(uid)
+                    else:
+                        failed += 1
+                        logger.warning("Broadcast error for %s: %s", uid, exc)
+                    break
+                except TelegramError as exc:
+                    if attempt == 0:
+                        await asyncio.sleep(1.0)
+                        continue
+                    failed += 1
+                    logger.warning("Broadcast error for %s: %s", uid, exc)
+                    break
+
+            await asyncio.sleep(0.05)  # رعایت سقف امن ۲۰ پیام در ثانیه تلگرام
+
+            if idx % 25 == 0 or idx == len(users):
+                await _safe_status(
+                    status_msg,
+                    f"📢 در حال ارسال... ({idx} از {len(users)})\n"
+                    f"✅ موفق: {sent} | 🚫 بلاک‌شده: {blocked} | ⚠️ خطا: {failed}",
+                )
+
+        await status_msg.edit_text(
+            f"✅ <b>ارسال همگانی با موفقیت تمام شد!</b>\n\n"
+            f"• کل لیست: <b>{len(users)}</b> نفر\n"
+            f"• ارسال موفق: <b>{sent}</b> نفر\n"
+            f"• بلاک‌شده (حذف از لیست): <b>{blocked}</b> نفر\n"
+            f"• خطای سایر: <b>{failed}</b> نفر",
+            parse_mode=ParseMode.HTML,
+        )
+    finally:
+        _broadcast_running = False
+
+
 async def tts_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     global last_success_info
     query = update.callback_query
@@ -518,6 +627,9 @@ async def tts_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         await query.answer("در حال تولید ویس فارسی... 🎙")
     except TelegramError:
         pass
+
+    if update.effective_user:
+        await register_user(update.effective_user.id)
 
     key = (query.message.chat_id, query.message.message_id)
     text = tts_reply_cache.get(key) or (query.message.text or "")
@@ -561,6 +673,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     user_id = update.effective_user.id
     chat_id = update.effective_chat.id
+
+    await register_user(user_id)
 
     img_bytes_list: list[bytes] = []
     img_mime = "image/jpeg"
@@ -617,7 +731,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
         # --- مسیر A: تولید عکس ---
         if intent == "generate_image":
-            ok, left = check_and_increment_quota(user_id, "image", DAILY_IMAGE_LIMIT)
+            ok, left = await check_and_increment_quota(user_id, "image", DAILY_IMAGE_LIMIT)
             if not ok:
                 await _safe_status(
                     status_message,
@@ -645,13 +759,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 )
                 await _safe_delete(status_message)
             except Exception:
-                refund_quota(user_id, "image")
+                await refund_quota(user_id, "image")
                 raise
             return
 
         # --- مسیر B: ویرایش عکس ---
         if intent == "edit_image" and img_bytes_list:
-            ok, left = check_and_increment_quota(user_id, "image", DAILY_IMAGE_LIMIT)
+            ok, left = await check_and_increment_quota(user_id, "image", DAILY_IMAGE_LIMIT)
             if not ok:
                 await _safe_status(
                     status_message,
@@ -679,7 +793,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 )
                 await _safe_delete(status_message)
             except Exception:
-                refund_quota(user_id, "image")
+                await refund_quota(user_id, "image")
                 raise
             return
 
@@ -720,7 +834,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 )
                 return
 
-            ok, left = check_and_increment_quota(user_id, "music", DAILY_MUSIC_LIMIT)
+            ok, left = await check_and_increment_quota(user_id, "music", DAILY_MUSIC_LIMIT)
             if not ok:
                 await _safe_status(
                     status_message,
@@ -771,7 +885,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 )
                 await _safe_delete(status_message)
             except Exception:
-                refund_quota(user_id, "music")
+                await refund_quota(user_id, "music")
                 raise
             finally:
                 active_music_users.discard(user_id)
@@ -836,6 +950,7 @@ def main() -> None:
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("reset", reset_command))
     app.add_handler(CommandHandler("debug", debug_command))
+    app.add_handler(CommandHandler("broadcast", broadcast_command))
     app.add_handler(CallbackQueryHandler(tts_callback_handler, pattern="^tts_this$"))
 
     supported_filters = (
