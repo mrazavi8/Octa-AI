@@ -7,10 +7,10 @@ from config import GROQ_ROUTER_MODEL, MAX_HISTORY, PROVIDERS, groq_client
 logger = logging.getLogger(__name__)
 
 IMG_NOUN_RE = re.compile(
-    r"(عکس|عکسی|عکسش|عکسشو|عکساش|عکسهاش|تصویر|تصویری|تصویرش|تصویرشو|پوستر|لوگو|نقاشی|طرح|کاور|بنر|والپیپر|آواتار|موکاپ|مکاپ|تصویرسازی|image|photo|picture|poster|logo)",
+    r"(عکس|عکسی|عکسش|عکسشو|عکساش|عکسهاش|عکسشون|عکساشون|تصویر|تصویری|تصویرش|تصویرشو|تصاویر|پوستر|لوگو|نقاشی|طرح|کاور|بنر|والپیپر|آواتار|موکاپ|مکاپ|تصویرسازی|image|photo|picture|poster|logo)",
     re.IGNORECASE,
 )
-# فقط افعال صریحِ خلق و طراحی (حذف افعال مبهم مثل «بده» و «بزن» برای جلوگیری از تولید عکس تصادفی)
+# افعال صریحِ خلق و طراحی با هوش مصنوعی
 IMG_CREATE_VERB_RE = re.compile(
     r"(بساز|بکش|درست\s*کن|طراحی\s*کن|جنریت|تولید\s*کن|خلق\s*کن|ایجاد\s*کن|generate|create|draw|design)",
     re.IGNORECASE,
@@ -25,25 +25,20 @@ TTS_RE = re.compile(r"(ویسش\s*کن|برام\s*بخون|به\s*ویس|تبد�
 
 # ضمایر اشاره‌ای که بدون خواندن تاریخچه چت نباید میانبر Regex بخورند
 PRONOUN_REF_RE = re.compile(
-    r"(عکسش|عکسشو|عکساش|عکسهاش|تصویرش|تصویرشو|پوسترش|لوگوش|براش|ازش|روش|توش|باهاش|اینو|اونو|همین|همون|قبلی|بالایی|موردش|دربارش)",
+    r"(عکسش|عکسشو|عکساش|عکسهاش|عکسشون|عکساشون|تصویرش|تصویرشو|پوسترش|لوگوش|براش|ازش|روش|توش|باهاش|اینو|اونو|همین|همون|قبلی|بالایی|موردش|دربارش|مشابهش)",
     re.IGNORECASE,
 )
 
-# تشخیص درخواست ارسال عکس واقعی از اینترنت/لینک (نباید عکس تخیلی ساخته شود)
-IMG_PRONOUN_RE = re.compile(r"(عکسش|عکسشو|عکساش|عکسهاش|عکس[\s‌]*هاش|تصویرش|تصویرشو)", re.IGNORECASE)
-FETCH_VERB_RE = re.compile(r"(بفرست|می[\s‌]*فرست|نشون\s*بده|نشان\s*بده|بده|داری\b|پیدا\s*کن)", re.IGNORECASE)
-LINK_OR_REAL_RE = re.compile(r"(لینک|سایت|گوگل|اینترنت|واقعی|اصلی|اورجینال|از\s*همون)", re.IGNORECASE)
-
 MEDIA_HINT_RE = re.compile(
-    r"(عکس|تصویر|پوستر|لوگو|نقاشی|طرح|کاور|بنر|والپیپر|آواتار|موکاپ|موزیک|آهنگ|موسیقی|ملودی|ویس|صدا|برام\s*بخون|ادیت|ویرایش|image|photo|picture|poster|logo|music|song|voice|audio|draw|generate)",
+    r"(عکس|تصویر|تصاویر|پوستر|لوگو|نقاشی|طرح|کاور|بنر|والپیپر|آواتار|موکاپ|موزیک|آهنگ|موسیقی|ملودی|ویس|صدا|برام\s*بخون|ادیت|ویرایش|image|photo|picture|poster|logo|music|song|voice|audio|draw|generate)",
     re.IGNORECASE,
 )
 
 _VAGUE_FILLER_RE = re.compile(
-    r"\b(?:عکس|عکسی|عکسش|عکسشو|عکساش|عکسهاش|تصویر|تصویری|تصویرش|تصویرشو|پوستر|لوگو|"
-    r"بساز|بکش|طراحی|درست|تولید|جنریت|کن|بفرست|بفرستی|میفرستی|میتونی|می[\s‌]*تونی|"
-    r"برام|برایم|بهم|بده|یه|یک|ازش|براش|اینو|اونو|همین|همون|لطفا|لطفاً|رو|را|از|"
-    r"send|photo|image|picture|pic|of|it|me|a|an|the|please|generate|create|make)\b",
+    r"\b(?:عکس|عکسی|عکسش|عکسشو|عکساش|عکسهاش|عکسشون|عکساشون|تصویر|تصویری|تصویرش|تصویرشو|تصاویر|پوستر|لوگو|"
+    r"بساز|بکش|طراحی|درست|تولید|جنریت|کن|بفرست|بفرس|بفرستی|میفرستی|میتونی|می[\s‌]*تونی|نشون|"
+    r"برام|برایم|بهم|بده|یه|یک|ازش|براش|اینو|اونو|همین|همون|لطفا|لطفاً|رو|را|از|و|"
+    r"send|photo|image|picture|pic|of|it|me|a|an|the|please|generate|create|make|show)\b",
     re.IGNORECASE,
 )
 
@@ -51,22 +46,25 @@ ROUTER_PROMPT = """
 تو مسیریاب دقیق (Intent Router) ربات تلگرام هستی. فقط یک JSON معتبر برگردان.
 
 قوانین حیاتی برای تشخیص نیت (intent):
-1. "chat" (اولویت پیش‌فرض در موارد مبهم):
-   - گفت‌وگو، تحلیل عکس، نوشتن پرامپت، سؤال عمومی یا تخصصی.
-   - بسیار مهم: اگر کاربر می‌خواهد «عکس واقعی یک محصول موجود (مثل عطر، گوشی، ماشین)، شخص واقعی، مکان یا عکس موجود در یک لینک/سایت» را برایش بفرستی یا نشان دهی (مثل: «عکسشو میفرستی»، «میتونی عکسشو بفرستی؟»، «از همون لینک عکسارو بفرست»، «عکس ورساچه بفرست») و به‌صراحت نخواسته با هوش مصنوعی تصویر جدیدی خلق/طراحی کنی، حتماً باید "chat" برگردانی!
-2. "generate_image":
-   - فقط زمانی انتخاب کن که کاربر به‌صراحت می‌خواهد تصویر، پوستر، لوگو، نقاشی یا طرح جدیدی با هوش مصنوعی بسازی یا طراحی کنی (has_image=false).
-   - الزام مهم: اگر کاربر در پیامش از ضمیر اشاره («براش»، «ازش»، «همین»، «عکسشو») استفاده کرده، حتماً با کمک recent_chat موضوع دقیق را پیدا کن و در payload یک توصیف کامل و مستقل بنویس (هرگز ضمیر مبهم در payload نگذار).
-   - اگر حتی با دیدن recent_chat هم سوژه تصویر مشخص و واضح نبود، حتماً "chat" برگردان.
+1. "search_image" (جستجو و دانلود عکس واقعی از گوگل):
+   - هر زمان کاربر می‌خواهد عکس واقعی یک محصول موجود (مثل عطر، گوشی، ماشین، کفش، لباس)، برند، مکان، شخص واقعی یا مدل‌های مشابه مورد بحث در چت را ببیند یا برایش بفرستی (مثل: «عکسشو بفرست»، «عکسشون و بفرس»، «میتونی عکسشو بفرستی؟»، «عکس مدلای مشابهش رو بفرست»، «عکس آیفون ۱۶ پرو مکس بفرست»).
+   - در آرایه "search_queries" بین ۱ تا ۴ عبارت جستجوی دقیق و تمیز برای گوگل بنویس (برای برندها و محصولات بین‌المللی حتماً نام دقیق انگلیسی + نوع محصول بنویس، مثلاً ["Versace Bright Crystal perfume bottle"]؛ برای موارد ایرانی و محلی به فارسی بنویس).
+   - اگر کاربر از ضمیر («عکسشو»، «عکسشون»، «مدلای مشابهش») استفاده کرده، حتماً موضوع یا فهرست مدل‌ها را از recent_chat استخراج کن. اگر کاربر گفت «عکس مدلای مشابهش رو بفرست» و هنوز لیست مدل‌های مشابه در recent_chat نبود، خودت ۳ مدل واقعی و معروفِ مشابه همان محصول را در search_queries بنویس!
+   - هرگز ضمیر مبهم مثل «عکسش» در search_queries نگذار؛ اگر حتی با خواندن recent_chat هم سوژه مشخص نبود، حتماً "chat" برگردان.
+2. "generate_image" (خلق و طراحی تصویر جدید با هوش مصنوعی):
+   - فقط زمانی انتخاب کن که کاربر به‌صراحت می‌خواهد تصویر جدید، پوستر، لوگو، نقاشی، کاراکتر یا طرح تخیلی با هوش مصنوعی بسازی یا طراحی کنی (has_image=false و با افعالی مثل بساز/بکش/طراحی کن).
+   - در صورت وجود ضمیر، موضوع را از recent_chat تکمیل کن و در payload توصیف مستقل بنویس.
 3. "edit_image":
-   - فقط وقتی has_image=true است و کاربر تغییر/ویرایش روی همان عکس پیوست‌شده می‌خواهد. اگر فقط سؤالی درباره عکس می‌پرسد باید "chat" باشد.
+   - فقط وقتی has_image=true است و کاربر تغییر/ویرایش روی همان عکس پیوست‌شده می‌خواهد. اگر فقط سؤالی درباره عکس می‌پرسد (مثل قیمت یا معرفی)، باید "chat" باشد.
 4. "tts":
    - کاربر می‌خواهد متنی را با صدا/ویس بخوانی.
 5. "music":
-   - کاربر به‌صراحت درخواست ساخت موزیک یا آهنگ دارد (در صورت وجود ضمیر، موضوع را از recent_chat تکمیل کن).
+   - کاربر به‌صراحت درخواست ساخت موزیک یا آهنگ دارد.
+6. "chat":
+   - گفت‌وگو، تحلیل عکس، نوشتن پرامپت، سؤال عمومی یا تخصصی و موارد مبهم.
 
 قالب دقیق JSON:
-{"intent":"chat|generate_image|edit_image|tts|music","payload":"توضیح کامل و تمیزشده بدون ضمیر مبهم","voice_gender":"female|male","music_style":"تگ انگلیسی سبک موزیک","lyrics":"متن ترانه یا [instrumental]"}
+{"intent":"chat|search_image|generate_image|edit_image|tts|music","payload":"توضیح کامل و تمیزشده","search_queries":["عبارت جستجوی دقیق ۱"],"voice_gender":"female|male","music_style":"تگ انگلیسی سبک موزیک","lyrics":"متن ترانه یا [instrumental]"}
 """
 
 
@@ -85,12 +83,12 @@ def _format_recent_history(recent_history: list[dict] | None) -> list[dict]:
         role = item.get("role", "")
         content = item.get("content", "")
         if role in ("user", "assistant") and isinstance(content, str) and content.strip():
-            compact.append({"role": role, "content": content.strip()[:260]})
+            compact.append({"role": role, "content": content.strip()[:300]})
     return compact
 
 
 def _is_vague_image_payload(payload: str) -> bool:
-    """جلوگیری قطعی از ارسال پرامپت‌های بدون سوژه مثل «عکسشو میفرستی» به موتور ساخت عکس"""
+    """جلوگیری قطعی از ارسال عبارت‌های بدون سوژه مشخص به جستجو یا تولید عکس"""
     norm = payload.replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
     cleaned = _VAGUE_FILLER_RE.sub(" ", norm)
     cleaned = re.sub(r"[^\w\u0600-\u06FF]+", "", cleaned)
@@ -105,6 +103,7 @@ async def route_intent(
     base = {
         "intent": "chat",
         "payload": text.strip(),
+        "search_queries": [],
         "voice_gender": "female",
         "music_style": "",
         "lyrics": "",
@@ -123,12 +122,7 @@ async def route_intent(
             base["voice_gender"] = "male"
         return base
 
-    # ۲. محافظ قطعی در برابر تولید عکس بی‌ربط وقتی کاربر دنبال «ارسال عکس واقعی / عکس از لینک» است
-    if not has_image and not has_create_verb and IMG_NOUN_RE.search(clean):
-        if LINK_OR_REAL_RE.search(clean) or (IMG_PRONOUN_RE.search(clean) and FETCH_VERB_RE.search(clean)):
-            return base
-
-    # ۳. میانبر سریع Regex فقط برای درخواست‌های صریح و بدون ضمیر مبهم
+    # ۲. میانبر سریع Regex فقط برای درخواست‌های صریح و بدون ضمیر مبهم
     if has_image and EDIT_RE.search(clean) and not PROMPT_ASK_RE.search(clean) and not has_pronoun:
         base["intent"] = "edit_image"
         return base
@@ -148,11 +142,11 @@ async def route_intent(
         base["intent"] = "music"
         return base
 
-    # ۴. مسیر فوق‌سریع برای چت معمولی بدون کلمات مدیا (تأخیر: ۰ میلی‌ثانیه)
+    # ۳. مسیر فوق‌سریع برای چت معمولی بدون کلمات مدیا (تأخیر: ۰ میلی‌ثانیه)
     if not has_image and not MEDIA_HINT_RE.search(clean):
         return base
 
-    # ۵. مسیریابی هوشمند همراه با کل تاریخچه فعال چت
+    # ۴. مسیریابی هوشمند همراه با کل تاریخچه فعال چت
     payload_obj = {
         "has_image": has_image,
         "recent_chat": _format_recent_history(recent_history),
@@ -162,9 +156,9 @@ async def route_intent(
 
     routers = []
     if groq_client:
-        routers.append((groq_client, GROQ_ROUTER_MODEL, "Groq-Fast", 4.0))
+        routers.append((groq_client, GROQ_ROUTER_MODEL, "Groq-Fast", 4.5))
         if GROQ_ROUTER_MODEL != "qwen/qwen3.8-27b":
-            routers.append((groq_client, "qwen/qwen3.8-27b", "Groq-Qwen", 5.0))
+            routers.append((groq_client, "qwen/qwen3.8-27b", "Groq-Qwen", 5.5))
     for p in PROVIDERS:
         if p["models"] and p["name"] != "Groq":
             routers.append((p["client"], p["models"][0], p["name"], 8.0))
@@ -192,14 +186,30 @@ async def route_intent(
 
 def _validate_route(data: dict, has_image: bool, original_text: str) -> dict:
     intent = data.get("intent", "chat")
-    if intent not in {"chat", "generate_image", "edit_image", "tts", "music"}:
+    if intent not in {"chat", "search_image", "generate_image", "edit_image", "tts", "music"}:
         intent = "chat"
     if intent == "edit_image" and not has_image:
         intent = "generate_image"
 
     payload = (data.get("payload") or original_text).strip()
 
-    # سپر نهایی: اگر همچنان پرامپت ساخت عکس بدون سوژه مشخص بود، به چت برگردان
+    raw_queries = data.get("search_queries") or []
+    if isinstance(raw_queries, str):
+        raw_queries = [raw_queries]
+    clean_queries = [
+        str(q).strip()
+        for q in raw_queries
+        if isinstance(q, str) and str(q).strip() and not _is_vague_image_payload(str(q).strip())
+    ][:4]
+
+    if intent == "search_image":
+        if not clean_queries:
+            if not _is_vague_image_payload(payload):
+                clean_queries = [payload]
+            else:
+                intent = "chat"
+                payload = original_text.strip()
+
     if intent == "generate_image" and _is_vague_image_payload(payload):
         intent = "chat"
         payload = original_text.strip()
@@ -207,6 +217,7 @@ def _validate_route(data: dict, has_image: bool, original_text: str) -> dict:
     return {
         "intent": intent,
         "payload": payload,
+        "search_queries": clean_queries,
         "voice_gender": "male" if data.get("voice_gender") == "male" else "female",
         "music_style": (data.get("music_style") or "").strip(),
         "lyrics": (data.get("lyrics") or "").strip(),
