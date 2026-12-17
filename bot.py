@@ -37,7 +37,6 @@ from config import (
     CLOUDFLARE_API_TOKEN,
     DAILY_IMAGE_LIMIT,
     DAILY_MUSIC_LIMIT,
-    HF_TOKEN,
     MAX_AUDIO_BYTES,
     MAX_HISTORY,
     MAX_IMAGE_BYTES,
@@ -48,7 +47,8 @@ from config import (
     mask_key,
 )
 from services.audio import generate_persian_voice, transcribe_voice
-from services.media import edit_image, generate_image, generate_music
+from services.media import edit_image, generate_image
+from services.music import generate_music, get_music_pool_status
 from services.router import route_intent
 
 logging.basicConfig(
@@ -68,19 +68,30 @@ NON_RETRY_STREAM_ERRORS = (
     asyncio.TimeoutError,
 )
 
+TEHRAN_TZ = datetime.timezone(datetime.timedelta(hours=3, minutes=30))
+
 user_histories: dict[int, deque] = defaultdict(lambda: deque(maxlen=MAX_HISTORY))
 disabled_models: set[tuple[str, str]] = set()
 last_errors: list[str] = []
 last_success_info: str = "هنوز پاسخ موفقی ثبت نشده است."
 
 daily_usage: dict[tuple[int, str, str], int] = defaultdict(int)
+active_music_users: set[int] = set()
 tts_reply_cache: dict[tuple[int, int], str] = {}
 
 
+def _today_tehran() -> str:
+    return datetime.datetime.now(TEHRAN_TZ).date().isoformat()
+
+
 def check_and_increment_quota(user_id: int, feature: str, limit: int) -> tuple[bool, int]:
+    """بررسی و کسر سهمیه روزانه بر اساس ساعت تهران (مدیر ربات معاف است)"""
     if ADMIN_USER_ID and user_id == ADMIN_USER_ID:
         return True, 999
-    today = datetime.date.today().isoformat()
+    today = _today_tehran()
+    if len(daily_usage) > 4000:
+        for k in [k for k in daily_usage if k[2] != today]:
+            daily_usage.pop(k, None)
     key = (user_id, feature, today)
     if daily_usage[key] >= limit:
         return False, 0
@@ -88,7 +99,17 @@ def check_and_increment_quota(user_id: int, feature: str, limit: int) -> tuple[b
     return True, limit - daily_usage[key]
 
 
+def refund_quota(user_id: int, feature: str) -> None:
+    """بازگرداندن سهمیه کاربر در صورت خطای سرور"""
+    if ADMIN_USER_ID and user_id == ADMIN_USER_ID:
+        return
+    key = (user_id, feature, _today_tehran())
+    if daily_usage[key] > 0:
+        daily_usage[key] -= 1
+
+
 def markdown_to_telegram_html(text: str) -> str:
+    """تبدیل ایمن Markdown به HTML استاندارد تلگرام"""
     code_blocks: list[str] = []
     inline_codes: list[str] = []
 
@@ -97,12 +118,7 @@ def markdown_to_telegram_html(text: str) -> str:
         code_blocks.append(f"<pre><code>{code}</code></pre>")
         return f"\x00CB{len(code_blocks) - 1}\x00"
 
-    text = re.sub(
-        r"```([a-zA-Z0-9_+-]*)\n?(.*?)```",
-        _save_code_block,
-        text,
-        flags=re.DOTALL,
-    )
+    text = re.sub(r"```([a-zA-Z0-9_+-]*)\n?(.*?)```", _save_code_block, text, flags=re.DOTALL)
 
     def _save_inline_code(match: re.Match) -> str:
         code = html.escape(match.group(1))
@@ -117,24 +133,18 @@ def markdown_to_telegram_html(text: str) -> str:
     text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text, flags=re.DOTALL)
     text = re.sub(r"__(.+?)__", r"<b>\1</b>", text, flags=re.DOTALL)
     text = re.sub(r"(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)", r"<i>\1</i>", text)
-    text = re.sub(
-        r"\[([^\]]+)\]\((https?://[^\s)]+)\)",
-        r'<a href="\2">\1</a>',
-        text,
-    )
+    text = re.sub(r"\[([^\]]+)\]\((https?://[^\s)]+)\)", r'<a href="\2">\1</a>', text)
 
     for idx, code_html in enumerate(inline_codes):
         text = text.replace(f"\x00IC{idx}\x00", code_html)
     for idx, block_html in enumerate(code_blocks):
         text = text.replace(f"\x00CB{idx}\x00", block_html)
-
     return text
 
 
 def split_text_smart(text: str, max_len: int = 3600) -> list[str]:
     if len(text) <= max_len:
         return [text]
-
     chunks: list[str] = []
     while len(text) > max_len:
         cut = text.rfind("\n", 0, max_len)
@@ -155,13 +165,10 @@ async def safe_edit_or_send(
     update: Update,
     add_tts_button: bool = False,
 ) -> None:
-    text = (raw_text or "").strip()
-    if not text:
-        text = "پاسخ معتبری دریافت نشد؛ لطفاً دوباره ارسال کنید."
-
+    text = (raw_text or "").strip() or "پاسخ معتبری دریافت نشد؛ لطفاً دوباره ارسال کنید."
     chunks = split_text_smart(text, max_len=3600)
     sent_msg = message
-    orig_msg_id = update.message.message_id if update.message else None
+    orig_id = update.message.message_id if update.message else None
 
     for idx, chunk in enumerate(chunks):
         formatted = markdown_to_telegram_html(chunk)
@@ -184,25 +191,31 @@ async def safe_edit_or_send(
                     sent_msg = await message.edit_text(chunk, reply_markup=markup)
                 except TelegramError:
                     sent_msg = await update.message.reply_text(
-                        chunk, reply_markup=markup, reply_to_message_id=orig_msg_id
+                        chunk, reply_markup=markup, reply_to_message_id=orig_id
                     )
             except TelegramError:
                 try:
                     sent_msg = await update.message.reply_text(
-                        formatted, parse_mode=ParseMode.HTML, reply_markup=markup, reply_to_message_id=orig_msg_id
+                        formatted,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=markup,
+                        reply_to_message_id=orig_id,
                     )
                 except TelegramError:
                     sent_msg = await update.message.reply_text(
-                        chunk, reply_markup=markup, reply_to_message_id=orig_msg_id
+                        chunk, reply_markup=markup, reply_to_message_id=orig_id
                     )
         else:
             try:
                 sent_msg = await update.message.reply_text(
-                    formatted, parse_mode=ParseMode.HTML, reply_markup=markup, reply_to_message_id=orig_msg_id
+                    formatted,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
+                    reply_to_message_id=orig_id,
                 )
             except BadRequest:
                 sent_msg = await update.message.reply_text(
-                    chunk, reply_markup=markup, reply_to_message_id=orig_msg_id
+                    chunk, reply_markup=markup, reply_to_message_id=orig_id
                 )
 
     if add_tts_button and sent_msg and len(text) <= 1800:
@@ -244,9 +257,10 @@ async def download_tg_bytes(file_obj) -> bytes:
 
 
 def get_model_timeout(model: str, has_image: bool) -> float:
-    if "pro" in model:
-        return 35.0 if has_image else 25.0
-    return 20.0 if has_image else 15.0
+    low = model.lower()
+    if any(k in low for k in ("pro", "argon", "astra", "claude")):
+        return 45.0 if has_image else 35.0
+    return 25.0 if has_image else 18.0
 
 
 async def call_model(
@@ -275,7 +289,6 @@ async def call_model(
             delta = getattr(delta_obj, "content", None) if delta_obj else None
             if not delta:
                 continue
-
             collected += delta
             now = time.monotonic()
             if (
@@ -283,9 +296,8 @@ async def call_model(
                 and now - last_edit >= STREAM_EDIT_INTERVAL
                 and len(collected) < 3900
             ):
-                preview = collected.replace("**", "") + " ▌"
                 try:
-                    await status_message.edit_text(preview)
+                    await status_message.edit_text(collected.replace("**", "") + " ▌")
                     last_edit = now
                 except TelegramError:
                     pass
@@ -329,14 +341,11 @@ async def generate_ai_reply(
     status_message: Message,
 ) -> str:
     global last_errors, last_success_info
-
     if not PROVIDERS:
         return "⚠️ هیچ کلید API هوش مصنوعی در تنظیمات سرور تعریف نشده است."
 
     history = user_histories[user_id]
-    base_messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-    base_messages.extend(list(history))
-
+    base_messages = [{"role": "system", "content": SYSTEM_PROMPT}] + list(history)
     current_errors: list[str] = []
     has_image = image_data_url is not None
 
@@ -344,34 +353,28 @@ async def generate_ai_reply(
         if has_image and not provider.get("supports_vision", False):
             continue
 
-        if has_image:
-            user_message = {
+        user_message = (
+            {
                 "role": "user",
                 "content": [
                     {"type": "text", "text": prompt_text},
                     {"type": "image_url", "image_url": {"url": image_data_url}},
                 ],
             }
-        else:
-            user_message = {"role": "user", "content": prompt_text}
-
+            if has_image
+            else {"role": "user", "content": prompt_text}
+        )
         messages = base_messages + [user_message]
 
         for model in provider["models"]:
             if (provider["name"], model) in disabled_models:
                 continue
-
             start_time = time.monotonic()
             try:
                 reply = await call_model(
-                    provider["client"],
-                    model,
-                    messages,
-                    status_message,
-                    has_image=has_image,
+                    provider["client"], model, messages, status_message, has_image
                 )
                 elapsed = time.monotonic() - start_time
-
                 history_entry = f"[تصویر پیوست‌شده]\n{prompt_text}" if has_image else prompt_text
                 history.append({"role": "user", "content": history_entry})
                 history.append({"role": "assistant", "content": reply})
@@ -380,14 +383,12 @@ async def generate_ai_reply(
                 last_success_info = f"{provider['name']} ({model} - {mode_tag}) در {elapsed:.2f} ثانیه"
                 last_errors = current_errors
                 return reply
-
             except Exception as exc:
                 if isinstance(exc, NotFoundError) or "404" in str(exc):
                     disabled_models.add((provider["name"], model))
-                short_err = f"{provider['name']} [{model}]: {type(exc).__name__} - {str(exc)[:180]}"
+                short_err = f"{provider['name']} [{model}]: {type(exc).__name__} - {str(exc)[:160]}"
                 current_errors.append(short_err)
                 logger.warning("خطا در %s", short_err)
-                continue
 
     last_errors = current_errors
     return "الان سرورهای هوش مصنوعی شلوغ هستند؛ لطفاً چند ثانیه دیگر دوباره پیام بدهید."
@@ -403,7 +404,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "• 🎤 <b>درک ویس:</b> ویس بفرست تا بفهمم و جواب بدم (حتی با ریپلای ویس روی عکس!).\n"
         "• 🎨 <b>ساخت و ادیت عکس:</b> بگو چی طراحی کنم یا روی عکست ریپلای کن و تغییرش رو بگو.\n"
         "• 🔊 <b>تولید ویس فارسی:</b> بنویس «این متنو برام بخون» یا دکمه زیر پیام‌ها رو بزن.\n"
-        "• 🎵 <b>ساخت موزیک:</b> سبک و فضای آهنگ مورد نظرت رو بگو.\n\n"
+        f"• 🎵 <b>ساخت موزیک:</b> سبک و فضای آهنگ مورد نظرت رو بگو (سهمیه روزانه: {DAILY_MUSIC_LIMIT} آهنگ).\n\n"
         "برای شروع گفت‌وگوی تازه از /reset استفاده کن."
     )
     await update.message.reply_text(
@@ -414,14 +415,16 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_histories[update.effective_user.id].clear()
     await update.message.reply_text(
-        "حافظه گفت‌وگو پاک شد. بفرما، از کجا شروع کنیم؟", reply_to_message_id=update.message.message_id
+        "حافظه گفت‌وگو پاک شد. بفرما، از کجا شروع کنیم؟",
+        reply_to_message_id=update.message.message_id,
     )
 
 
 async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if ADMIN_USER_ID and update.effective_user.id != ADMIN_USER_ID:
         await update.message.reply_text(
-            "⛔ این دستور فقط برای مدیر ربات فعال است.", reply_to_message_id=update.message.message_id
+            "⛔ این دستور فقط برای مدیر ربات فعال است.",
+            reply_to_message_id=update.message.message_id,
         )
         return
 
@@ -437,20 +440,16 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     provider_summary = "\n".join(lines) if lines else "هیچ سرویسی فعال نیست"
     cf_status = "✅ فعال" if (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN) else "❌ غیرفعال"
-    hf_status = f"✅ فعال [{mask_key(HF_TOKEN)}]" if HF_TOKEN else "❌ غیرفعال"
     blaze_status = f"✅ فعال [{mask_key(BLAZE_API_KEY)}]" if BLAZE_API_KEY else "⚪ تنظیم نشده"
+    hf_status = get_music_pool_status()
+    errors_text = "\n".join(f"• {e}" for e in last_errors[-6:]) if last_errors else "خطایی ثبت نشده است."
 
-    errors_text = (
-        "\n".join(f"• {e}" for e in last_errors[-6:])
-        if last_errors
-        else "خطایی ثبت نشده است."
-    )
     msg = (
         f"<b>سرویس‌های چت و ویژن:</b>\n{html.escape(provider_summary)}\n\n"
         f"<b>سرویس‌های چندرسانه‌ای:</b>\n"
         f"• Cloudflare Image/Edit: {cf_status}\n"
         f"• BlazeAPI Failover: {blaze_status}\n"
-        f"• HuggingFace Music: {hf_status}\n\n"
+        f"• HuggingFace Music: {html.escape(hf_status)}\n\n"
         f"<b>آخرین پاسخ موفق:</b>\n{html.escape(last_success_info)}\n\n"
         f"<b>آخرین خطاها:</b>\n<code>{html.escape(errors_text)}</code>"
     )
@@ -460,6 +459,7 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def tts_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global last_success_info
     query = update.callback_query
     await query.answer("در حال تولید ویس فارسی... 🎙")
 
@@ -469,17 +469,22 @@ async def tts_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     try:
-        await context.bot.send_chat_action(
-            chat_id=query.message.chat_id, action=ChatAction.RECORD_VOICE
-        )
-        ogg_bytes, _ = await generate_persian_voice(text, gender="female")
+        try:
+            await context.bot.send_chat_action(
+                chat_id=query.message.chat_id, action=ChatAction.RECORD_VOICE
+            )
+        except Exception:
+            pass
+        ogg_bytes, engine = await generate_persian_voice(text, gender="female")
+        last_success_info = f"TTS Button ({engine})"
         await query.message.reply_voice(
             voice=io.BytesIO(ogg_bytes), reply_to_message_id=query.message.message_id
         )
     except Exception as exc:
         logger.error("خطا در دکمه ویس: %s", exc)
         await query.message.reply_text(
-            "تولید ویس با خطا مواجه شد؛ لطفاً دوباره امتحان کن.", reply_to_message_id=query.message.message_id
+            "تولید ویس با خطا مواجه شد؛ لطفاً دوباره امتحان کن.",
+            reply_to_message_id=query.message.message_id,
         )
 
 
@@ -544,50 +549,58 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
         # --- مسیر A: تولید عکس ---
         if intent == "generate_image":
-            ok, _ = check_and_increment_quota(user_id, "image", DAILY_IMAGE_LIMIT)
+            ok, left = check_and_increment_quota(user_id, "image", DAILY_IMAGE_LIMIT)
             if not ok:
                 await status_message.edit_text(
-                    f"⚠️ سهمیه روزانه تولید عکس شما ({DAILY_IMAGE_LIMIT} عدد) به پایان رسیده است."
+                    f"⚠️ سهمیه روزانه تولید عکس شما ({DAILY_IMAGE_LIMIT} عدد) تمام شده است.\n"
+                    "فردا بعد از ساعت ۰۰:۰۰ به وقت تهران سهمیه شما شارژ می‌شود."
                 )
                 return
-
             try:
-                await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
+                try:
+                    await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
+                except Exception:
+                    pass
+                await status_message.edit_text("🎨 در حال طراحی تصویر شما...")
+                img_out, _, engine = await generate_image(payload)
+                last_success_info = f"Image Gen ({engine})"
+                await msg.reply_photo(
+                    photo=io.BytesIO(img_out),
+                    caption=f"✨ تصویر آماده شد! ({BRAND_NAME})",
+                    reply_to_message_id=msg.message_id,
+                )
+                await status_message.delete()
             except Exception:
-                pass
-            await status_message.edit_text("🎨 در حال طراحی تصویر شما...")
-            img_out, _, engine = await generate_image(payload)
-            last_success_info = f"Image Gen ({engine})"
-            await msg.reply_photo(
-                photo=io.BytesIO(img_out),
-                caption=f"✨ تصویر آماده شد! ({BRAND_NAME})",
-                reply_to_message_id=msg.message_id,
-            )
-            await status_message.delete()
+                refund_quota(user_id, "image")
+                raise
             return
 
         # --- مسیر B: ویرایش عکس ---
         if intent == "edit_image" and img_bytes_list:
-            ok, _ = check_and_increment_quota(user_id, "image", DAILY_IMAGE_LIMIT)
+            ok, left = check_and_increment_quota(user_id, "image", DAILY_IMAGE_LIMIT)
             if not ok:
                 await status_message.edit_text(
-                    f"⚠️ سهمیه روزانه پردازش تصویر شما ({DAILY_IMAGE_LIMIT} عدد) به پایان رسیده است."
+                    f"⚠️ سهمیه روزانه پردازش تصویر شما ({DAILY_IMAGE_LIMIT} عدد) تمام شده است.\n"
+                    "فردا بعد از ساعت ۰۰:۰۰ به وقت تهران سهمیه شما شارژ می‌شود."
                 )
                 return
-
             try:
-                await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
+                try:
+                    await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
+                except Exception:
+                    pass
+                await status_message.edit_text("🪄 در حال ویرایش تصویر...")
+                img_out, _, engine = await edit_image(payload, img_bytes_list)
+                last_success_info = f"Image Edit ({engine})"
+                await msg.reply_photo(
+                    photo=io.BytesIO(img_out),
+                    caption=f"✨ ویرایش انجام شد! ({BRAND_NAME})",
+                    reply_to_message_id=msg.message_id,
+                )
+                await status_message.delete()
             except Exception:
-                pass
-            await status_message.edit_text("🪄 در حال ویرایش تصویر...")
-            img_out, _, engine = await edit_image(payload, img_bytes_list)
-            last_success_info = f"Image Edit ({engine})"
-            await msg.reply_photo(
-                photo=io.BytesIO(img_out),
-                caption=f"✨ ویرایش انجام شد! ({BRAND_NAME})",
-                reply_to_message_id=msg.message_id,
-            )
-            await status_message.delete()
+                refund_quota(user_id, "image")
+                raise
             return
 
         # --- مسیر C: تولید ویس فارسی ---
@@ -612,34 +625,49 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await status_message.delete()
             return
 
-        # --- مسیر D: تولید موزیک ---
+        # --- مسیر D: تولید موزیک (ACE-Music-V1-Flash با چرخش چند اکانت HF) ---
         if intent == "music":
-            ok, _ = check_and_increment_quota(user_id, "music", DAILY_MUSIC_LIMIT)
-            if not ok:
+            if user_id in active_music_users:
                 await status_message.edit_text(
-                    f"⚠️ سهمیه روزانه ساخت موزیک شما ({DAILY_MUSIC_LIMIT} قطعه) به پایان رسیده است."
+                    "⏳ یک درخواست موزیک برای شما در حال پردازش است؛ لطفاً تا پایان آن صبر کنید."
                 )
                 return
 
+            ok, left = check_and_increment_quota(user_id, "music", DAILY_MUSIC_LIMIT)
+            if not ok:
+                await status_message.edit_text(
+                    f"⚠️ سهمیه روزانه ساخت موزیک شما ({DAILY_MUSIC_LIMIT} آهنگ در روز) تمام شده است.\n"
+                    "فردا بعد از ساعت ۰۰:۰۰ به وقت تهران سهمیه شما دوباره شارژ می‌شود."
+                )
+                return
+
+            active_music_users.add(user_id)
             try:
-                await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.RECORD_VOICE)
+                try:
+                    await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.RECORD_VOICE)
+                except Exception:
+                    pass
+                await status_message.edit_text(
+                    "🎵 در حال ساخت موزیک اختصاصی (حدود ۳۰ تا ۹۰ ثانیه زمان می‌برد)..."
+                )
+                music_bytes, ext, tags, engine_info = await generate_music(
+                    payload, route["music_style"], route["lyrics"]
+                )
+                last_success_info = f"Music ({engine_info})"
+                quota_note = "" if left > 100 else f"\n🎧 سهمیه باقی‌مانده امروز شما: {left} آهنگ"
+                await msg.reply_audio(
+                    audio=io.BytesIO(music_bytes),
+                    filename=f"octa_music{ext}",
+                    title=f"موزیک اختصاصی {BRAND_NAME}",
+                    caption=f"🎵 سبک: {tags[:140]}{quota_note}",
+                    reply_to_message_id=msg.message_id,
+                )
+                await status_message.delete()
             except Exception:
-                pass
-            await status_message.edit_text(
-                "🎵 در حال ساخت موزیک (حدود ۳۰ تا ۹۰ ثانیه زمان می‌برد)..."
-            )
-            music_bytes, tags = await generate_music(
-                payload, route["music_style"], route["lyrics"]
-            )
-            last_success_info = "Music (HF ACE-Step)"
-            await msg.reply_audio(
-                audio=io.BytesIO(music_bytes),
-                filename="octa_music.wav",
-                title=f"موزیک اختصاصی {BRAND_NAME}",
-                caption=f"🎵 سبک: {tags[:120]}",
-                reply_to_message_id=msg.message_id,
-            )
-            await status_message.delete()
+                refund_quota(user_id, "music")
+                raise
+            finally:
+                active_music_users.discard(user_id)
             return
 
         # --- مسیر E: چت متنی و تحلیل تصویر ---
@@ -677,7 +705,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         logger.exception("خطای پیش‌بینی‌نشده در پردازش پیام: %s", exc)
         await safe_edit_or_send(
             status_message,
-            f"⚠️ در انجام این درخواست خطایی رخ داد:\n{str(exc)[:160]}",
+            f"⚠️ در انجام این درخواست خطایی رخ داد:\n{str(exc)[:180]}",
             update,
         )
 
@@ -716,3 +744,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+# END_OF_BOT_FILE
