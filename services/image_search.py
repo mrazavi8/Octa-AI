@@ -30,9 +30,10 @@ MAX_DOWNLOAD_BYTES = 9 * 1024 * 1024  # حداکثر ۹ مگابایت
 MIN_DIMENSION = 350
 
 MAX_TRACKED_USERS = 1000
-MAX_SENT_PER_USER = 150               # نگهداری تا ۱۵۰ عکس آخر برای جلوگیری از تکرار
+MAX_SENT_PER_USER = 150               # نگهداری تا ۱۵۰ عکس آخر هر کاربر برای جلوگیری از تکرار
 QUERY_PAGE_TTL = 1800                 # ۳۰ دقیقه نگهداری شماره صفحه برای هر کوئری
 MAX_PAGE_DEPTH = 4                    # حداکثر ۴ صفحه برای یک موضوع
+DHASH_MAX_DISTANCE = 10               # آستانه تشخیص شباهت تصویری (کپی یا تغییر سایز همان عکس)
 
 BLOCKED_DOMAINS = (
     "shutterstock.com",
@@ -152,30 +153,49 @@ def _advance_query_page(user_id: int, query: str, last_page: int) -> None:
     _user_query_pages[key] = (next_page, time.monotonic())
 
 
-def _compute_dhash(data: bytes) -> int | None:
-    """محاسبه اثرانگشت تصویری برای شناسایی عکس‌های تکراری با کیفیت یا سایز متفاوت (در صورت وجود Pillow)"""
-    if Image is None:
-        return None
+def _dhash_from_gray_9x8(pixels) -> int:
+    bits = 0
+    for row in range(8):
+        offset = row * 9
+        for col in range(8):
+            bits = (bits << 1) | (1 if pixels[offset + col] > pixels[offset + col + 1] else 0)
+    return bits
+
+
+async def _compute_dhash(data: bytes) -> int | None:
+    """محاسبه اثرانگشت تصویری ۶۴ بیتی (ابتدا با Pillow و در صورت نبود آن، با ffmpeg)"""
+    if Image is not None:
+        try:
+            resample = getattr(Image, "Resampling", Image).LANCZOS
+            with Image.open(io.BytesIO(data)) as im:
+                im = im.convert("L").resize((9, 8), resample)
+                return _dhash_from_gray_9x8(list(im.getdata()))
+        except Exception:
+            pass
+
+    # پشتیبان سریع با ffmpeg (بدون نیاز به نصب کتابخانه اضافه)
     try:
-        resample = getattr(Image, "Resampling", Image).LANCZOS
-        with Image.open(io.BytesIO(data)) as im:
-            im = im.convert("L").resize((9, 8), resample)
-            pixels = list(im.getdata())
-        bits = 0
-        for row in range(8):
-            offset = row * 9
-            for col in range(8):
-                bits = (bits << 1) | (1 if pixels[offset + col] > pixels[offset + col + 1] else 0)
-        return bits
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-v", "error", "-i", "pipe:0",
+            "-frames:v", "1", "-vf", "scale=9:8,format=gray",
+            "-f", "rawvideo", "pipe:1",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(input=data), timeout=4.0)
+        if proc.returncode == 0 and len(out) == 72:
+            return _dhash_from_gray_9x8(out)
     except Exception:
-        return None
+        pass
+    return None
 
 
 def _is_visually_duplicate(dhash: int | None, existing_dhashes: set[int]) -> bool:
     if dhash is None:
         return False
     for old in existing_dhashes:
-        if (dhash ^ old).bit_count() <= 8:
+        if (dhash ^ old).bit_count() <= DHASH_MAX_DISTANCE:
             return True
     return False
 
@@ -391,161 +411,175 @@ async def _search_candidates(query: str, page: int) -> tuple[list[dict], str]:
     return await _search_bing_fallback(query, num=20, page=page)
 
 
-async def _fetch_images_for_query(
+async def _pick_unique_from_candidates(
+    candidates: list[dict],
     query: str,
+    label: str,
     limit: int,
-    user_id: int,
-    batch_hashes: set[str],
-    batch_dhashes: set[int],
-) -> tuple[list[dict], str]:
-    sent_urls_dq, sent_hashes_dq, sent_dhashes_dq = _get_user_memory(user_id)
-    known_urls = set(sent_urls_dq)
-    known_hashes = set(sent_hashes_dq) | batch_hashes
-    known_dhashes = set(sent_dhashes_dq) | batch_dhashes
+    known_urls: set[str],
+    known_hashes: set[str],
+    known_dhashes: set[int],
+    sent_urls_dq: deque[str],
+    sent_hashes_dq: deque[str],
+    sent_dhashes_dq: deque[int],
+) -> list[dict]:
+    """دانلود و انتخاب تصاویر کاملاً یکتا با به‌روزرسانی زنده حافظه ضدتکرار"""
+    picked: list[dict] = []
+    fresh_high_res: list[tuple[dict, str]] = []
+    seen_in_batch_urls: set[str] = set()
 
-    start_page = _get_start_page(user_id, query)
-    downloaded: list[dict] = []
-    engine = "ImageSearch"
-    last_page_used = start_page
-
-    # در صورت تکراری بودن نتایج صفحه اول، خودکار تا صفحه بعد پیش می‌رود
-    pages_to_try = [start_page]
-    if start_page < MAX_PAGE_DEPTH:
-        pages_to_try.append(start_page + 1)
-
-    for page in pages_to_try:
-        if len(downloaded) >= limit:
-            break
-        last_page_used = page
-        candidates, engine = await _search_candidates(query, page=page)
-
-        # اگر کوئری شامل عملگرهای منفی بود و نتیجه‌ای نداشت، بدون آن‌ها یک‌بار تلاش کن
-        if not candidates and page == start_page and "-" in query:
-            simplified = re.sub(r"\s*-\S+", "", query).strip()
-            if simplified and simplified != query:
-                candidates, engine = await _search_candidates(simplified, page=1)
-
-        if not candidates:
+    for c in candidates:
+        url = c.get("url") or ""
+        if _is_blocked_url(url):
             continue
+        norm_u = _normalize_url(url)
+        if norm_u in known_urls or norm_u in seen_in_batch_urls:
+            continue
+        seen_in_batch_urls.add(norm_u)
+        fresh_high_res.append((c, norm_u))
 
-        fresh_high_res = []
-        for c in candidates:
-            url = c.get("url") or ""
-            if _is_blocked_url(url):
+    for i in range(0, min(len(fresh_high_res), 18), 5):
+        if len(picked) >= limit:
+            break
+        batch = fresh_high_res[i : i + 5]
+        results = await asyncio.gather(*(_download_valid_image(c["url"]) for c, _ in batch))
+        for (cand, norm_u), raw in zip(batch, results):
+            if not raw:
                 continue
-            norm_u = _normalize_url(url)
-            if norm_u in known_urls:
+            digest = hashlib.md5(raw).hexdigest()
+            if digest in known_hashes:
                 continue
-            fresh_high_res.append((c, norm_u))
+            dhash = await _compute_dhash(raw)
+            if _is_visually_duplicate(dhash, known_dhashes):
+                continue
 
-        for i in range(0, min(len(fresh_high_res), 15), 5):
-            if len(downloaded) >= limit:
+            known_urls.add(norm_u)
+            known_hashes.add(digest)
+            sent_urls_dq.append(norm_u)
+            sent_hashes_dq.append(digest)
+            if dhash is not None:
+                known_dhashes.add(dhash)
+                sent_dhashes_dq.append(dhash)
+
+            picked.append({
+                "bytes": raw,
+                "query": query,
+                "label": label,
+                "title": cand.get("title") or label,
+            })
+            if len(picked) >= limit:
                 break
-            batch = fresh_high_res[i : i + 5]
-            results = await asyncio.gather(*(_download_valid_image(c["url"]) for c, _ in batch))
-            for (cand, norm_u), raw in zip(batch, results):
-                if not raw:
-                    continue
-                digest = hashlib.md5(raw).hexdigest()
-                if digest in known_hashes:
-                    continue
-                dhash = _compute_dhash(raw)
-                if _is_visually_duplicate(dhash, known_dhashes):
-                    continue
 
-                known_urls.add(norm_u)
-                known_hashes.add(digest)
-                batch_hashes.add(digest)
-                sent_urls_dq.append(norm_u)
-                sent_hashes_dq.append(digest)
-                if dhash is not None:
-                    known_dhashes.add(dhash)
-                    batch_dhashes.add(dhash)
-                    sent_dhashes_dq.append(dhash)
+    # پشتیبان: تامبنیل‌های تکراری‌نشده در صورت خطا روی همه لینک‌های اصلی
+    if not picked:
+        for cand in candidates[:6]:
+            thumb = cand.get("thumb") or ""
+            if not thumb or _is_blocked_url(thumb):
+                continue
+            norm_t = _normalize_url(thumb)
+            if norm_t in known_urls:
+                continue
+            raw = await _download_valid_image(thumb)
+            if not raw:
+                continue
+            digest = hashlib.md5(raw).hexdigest()
+            if digest in known_hashes:
+                continue
+            dhash = await _compute_dhash(raw)
+            if _is_visually_duplicate(dhash, known_dhashes):
+                continue
 
-                downloaded.append({
-                    "bytes": raw,
-                    "query": query,
-                    "title": cand.get("title") or query,
-                })
-                if len(downloaded) >= limit:
-                    break
+            known_urls.add(norm_t)
+            known_hashes.add(digest)
+            sent_urls_dq.append(norm_t)
+            sent_hashes_dq.append(digest)
+            if dhash is not None:
+                known_dhashes.add(dhash)
+                sent_dhashes_dq.append(dhash)
 
-        # اگر از لینک‌های اصلی عکسی دانلود نشد، از تامبنیل‌های تکراری‌نشده استفاده کن
-        if not downloaded:
-            for cand in candidates[:6]:
-                thumb = cand.get("thumb") or ""
-                if not thumb or _is_blocked_url(thumb):
-                    continue
-                norm_t = _normalize_url(thumb)
-                if norm_t in known_urls:
-                    continue
-                raw = await _download_valid_image(thumb)
-                if not raw:
-                    continue
-                digest = hashlib.md5(raw).hexdigest()
-                if digest in known_hashes:
-                    continue
-                dhash = _compute_dhash(raw)
-                if _is_visually_duplicate(dhash, known_dhashes):
-                    continue
+            picked.append({
+                "bytes": raw,
+                "query": query,
+                "label": label,
+                "title": cand.get("title") or label,
+            })
+            if len(picked) >= limit:
+                break
 
-                known_urls.add(norm_t)
-                known_hashes.add(digest)
-                batch_hashes.add(digest)
-                sent_urls_dq.append(norm_t)
-                sent_hashes_dq.append(digest)
-                if dhash is not None:
-                    known_dhashes.add(dhash)
-                    batch_dhashes.add(dhash)
-                    sent_dhashes_dq.append(dhash)
-
-                downloaded.append({
-                    "bytes": raw,
-                    "query": query,
-                    "title": cand.get("title") or query,
-                })
-                if len(downloaded) >= limit:
-                    break
-
-    if downloaded:
-        _advance_query_page(user_id, query, last_page_used)
-
-    return downloaded, engine
+    return picked
 
 
-async def search_and_download_images(queries: list[str], user_id: int = 0) -> tuple[list[dict], str]:
+async def search_and_download_images(
+    queries: list[str],
+    user_id: int = 0,
+    labels: list[str] | None = None,
+) -> tuple[list[dict], str]:
     """
-    جستجو و دانلود عکس‌های واقعی و غیرتکراری برای کاربر:
-    - ۱ موضوع: تا ۳ عکس جدید و باکیفیت
-    - چند موضوع (تا ۴ مورد): ۱ عکس جدید و باکیفیت برای هر موضوع
+    جستجو و دانلود عکس‌های واقعی و غیرتکراری بدون تداخل هم‌زمانی:
+    - ۱ موضوع: تا ۳ عکس جدید و متفاوت
+    - چند موضوع (تا ۴ مورد): جستجوی هم‌زمان + انتخاب نوبتی با حافظه ضدتکرار زنده
     """
-    clean_queries = []
-    for q in queries:
+    pairs: list[tuple[str, str]] = []
+    seen_q: set[str] = set()
+    for idx, q in enumerate(queries):
         qs = (q or "").strip()
-        if qs and qs.lower() not in {x.lower() for x in clean_queries}:
-            clean_queries.append(qs)
-    clean_queries = clean_queries[:4]
+        q_key = _normalize_query(qs)
+        if qs and q_key not in seen_q:
+            seen_q.add(q_key)
+            lbl = (labels[idx].strip() if labels and idx < len(labels) and labels[idx].strip() else qs)
+            pairs.append((qs, lbl))
+    pairs = pairs[:4]
 
-    if not clean_queries:
+    if not pairs:
         return [], "None"
 
-    per_query = 3 if len(clean_queries) == 1 else 1
-    batch_hashes: set[str] = set()
-    batch_dhashes: set[int] = set()
+    per_query = 3 if len(pairs) == 1 else 1
+    sent_urls_dq, sent_hashes_dq, sent_dhashes_dq = _get_user_memory(user_id)
+    known_urls = set(sent_urls_dq)
+    known_hashes = set(sent_hashes_dq)
+    known_dhashes = set(sent_dhashes_dq)
 
-    tasks = [
-        _fetch_images_for_query(q, limit=per_query, user_id=user_id, batch_hashes=batch_hashes, batch_dhashes=batch_dhashes)
-        for q in clean_queries
-    ]
-    all_res = await asyncio.gather(*tasks)
+    # مرحله ۱: دریافت سریع لیست نتایج صفحه اول برای همه کوئری‌ها به‌صورت هم‌زمان
+    start_pages = [_get_start_page(user_id, q) for q, _ in pairs]
+    initial_searches = await asyncio.gather(
+        *(_search_candidates(q, page=pg) for (q, _), pg in zip(pairs, start_pages))
+    )
 
     photos: list[dict] = []
     engines: list[str] = []
-    for items, eng in all_res:
-        if eng and eng not in engines:
-            engines.append(eng)
-        photos.extend(items)
+
+    # مرحله ۲: دانلود و انتخاب نوبتی با حافظه زنده (تضمین صفر شدن عکس‌های تکراری در یک آلبوم)
+    for (q, lbl), start_pg, (candidates, engine) in zip(pairs, start_pages, initial_searches):
+        last_page_used = start_pg
+        picked: list[dict] = []
+
+        if candidates:
+            picked = await _pick_unique_from_candidates(
+                candidates, q, lbl, per_query,
+                known_urls, known_hashes, known_dhashes,
+                sent_urls_dq, sent_hashes_dq, sent_dhashes_dq,
+            )
+
+        # اگر نتایج این صفحه کافی نبود یا تکراری بود، خودکار سراغ صفحه بعد برو
+        if len(picked) < per_query and start_pg < MAX_PAGE_DEPTH:
+            next_pg = start_pg + 1
+            last_page_used = next_pg
+            next_cands, next_eng = await _search_candidates(q, page=next_pg)
+            if next_eng:
+                engine = next_eng
+            if next_cands:
+                more = await _pick_unique_from_candidates(
+                    next_cands, q, lbl, per_query - len(picked),
+                    known_urls, known_hashes, known_dhashes,
+                    sent_urls_dq, sent_hashes_dq, sent_dhashes_dq,
+                )
+                picked.extend(more)
+
+        if picked:
+            _advance_query_page(user_id, q, last_page_used)
+            photos.extend(picked)
+            if engine and engine not in engines:
+                engines.append(engine)
 
     engine_label = " + ".join(engines) if engines else "ImageSearch"
     return photos, engine_label
