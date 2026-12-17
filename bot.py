@@ -84,8 +84,8 @@ MODEL_COOLDOWN_SECONDS = 900      # ۱۵ دقیقه استراحت برای مد
 AUTH_COOLDOWN_SECONDS = 3600      # ۱ ساعت استراحت برای خطای احراز هویت
 
 # اولویت مسیر تخصصی (سؤالات اصلی) و مسیر سریع (احوالپرسی و تشکر)
-CHAT_PROVIDER_ORDER = os.getenv("CHAT_PROVIDER_ORDER", "tooken,gemini,groq").strip().strip('"').strip("'")
-FAST_CHAT_PROVIDER_ORDER = os.getenv("FAST_CHAT_PROVIDER_ORDER", "gemini,groq,tooken").strip().strip('"').strip("'")
+CHAT_PROVIDER_ORDER = os.getenv("CHAT_PROVIDER_ORDER", "tooken,groq,gemini").strip().strip('"').strip("'")
+FAST_CHAT_PROVIDER_ORDER = os.getenv("FAST_CHAT_PROVIDER_ORDER", "groq,gemini,tooken").strip().strip('"').strip("'")
 
 # عبارات مجاز برای مسیر سریع (لیست سفید سخت‌گیرانه؛ بدون کلمات تأیید مثل «بله/باشه» برای حفظ کیفیت چت‌های چندمرحله‌ای)
 _CASUAL_PHRASES = (
@@ -99,7 +99,6 @@ _CASUAL_PHRASES = (
     r"تست", r"test", r"ping", r"الو", r"های", r"هی", r"هلو",
     r"hi", r"hello", r"hey", r"salam", r"dorood", r"good\s*(?:morning|afternoon|evening|night)",
     r"how\s*are\s*you", r"what'?s\s*up", r"sup", r"thanks?", r"thank\s*you", r"thx", r"bye", r"goodbye",
-    r"اسمت\s*چیه", r"کی\s*هستی", r"چی\s*هستی",
     r"عزیزم", r"رفیق", r"دوست\s*عزیز", r"ربات", r"هوش\s*مصنوعی", r"اکتا",
 )
 _CASUAL_UNIT = f"(?:{'|'.join(_CASUAL_PHRASES)})"
@@ -109,6 +108,29 @@ SIMPLE_CASUAL_RE = re.compile(
 )
 PURE_EMOJI_RE = re.compile(r"^[\s\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]+$")
 STRIP_PUNCT_RE = re.compile(r"[؟?!.,،؛:…~_\-()\[\]«»\"'❤️🙏👋😊🌹🔥👍👌]+")
+
+# تشخیص دقیق پرسش‌های مستقیم درباره نام مدل و سازنده ربات
+MODEL_IDENTITY_RE = re.compile(
+    r"^(?:"
+    r"(?:تو\s+|شما\s+)?(?:چه|کدوم|کدام)\s*(?:مدل|مدلی|ورژن|نسخه|موتور|هوش\s*مصنوعی)(?:\s*(?:ای|ی|هستی|هستید|داری|دارید))?"
+    r"|(?:اسم|نام|نسخه|ورژن|نوع)\s*(?:مدل|هوش\s*مصنوعی|موتور)(?:ت|تون|تو|شما)?\s*(?:چیه|چیست|کدومه|کدام\s*است)"
+    r"|مدل(?:ت|تون)\s*(?:چیه|چیست|کدومه|کدامه)"
+    r"|(?:تو\s+|شما\s+)?(?:از\s+چه|با\s+چه|بر\s*پایه\s*چه|روی\s*چه)\s*(?:مدل|مدلی|هوش\s*مصنوعی|موتوری)\s*(?:کار\s*میکنی|استفاده\s*میکنی|هستی|ساخته\s*شدی|ساخته\s*شده\s*ای)"
+    r"|(?:تو\s+|شما\s+)?(?:کی|چی)\s*(?:هستی|هستید)"
+    r"|(?:سازنده|سازندت|سازنده\s*ات|طراح)\s*(?:تو\s+|شما\s+)?(?:کیه|کیست|چه\s*کسی\s*است)"
+    r"|کی\s*(?:تورو|تو\s*رو|شما\s*رو)\s*ساخته"
+    r"|(?:what|which)\s+(?:ai\s+)?model\s+are\s+you"
+    r"|who\s+(?:made|created|built)\s+you"
+    r")$",
+    re.IGNORECASE,
+)
+
+# پاک‌سازی خودکار نام مدل‌های داخلی در صورت نشت از سرور واسط
+_INTERNAL_MODEL_LEAK_RE = re.compile(
+    r"\b(?:gpt-?6\.2-?astra|gemini-?4-?argon|gemini-?3\.8-?flash|gemini-?2\.5-?flash|gemini-?flash-?latest|"
+    r"deepseek-?v4\.1-?flash|claude-?haiku-?5\.5|qwen/?qwen3\.8-?27b|openai/?gpt-?oss-?(?:20b|120b)|tooken\.?club)\b",
+    re.IGNORECASE,
+)
 
 user_histories: dict[int, deque] = defaultdict(lambda: deque(maxlen=MAX_HISTORY))
 disabled_models: set[tuple[str, str]] = set()
@@ -120,6 +142,34 @@ active_music_users: set[int] = set()
 tts_reply_cache: dict[tuple[int, int], str] = {}
 _broadcast_running: bool = False
 _draft_http: httpx.AsyncClient | None = None
+
+
+def _normalize_persian(text: str) -> str:
+    norm = (text or "").strip().replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
+    norm = STRIP_PUNCT_RE.sub(" ", norm)
+    return re.sub(r"\s+", " ", norm).strip()
+
+
+def is_model_identity_question(
+    text: str,
+    has_image: bool,
+    has_reply: bool,
+    is_forwarded: bool,
+) -> bool:
+    """تشخیص پرسش‌های مستقیم کاربر درباره نام مدل یا سازنده ربات"""
+    if has_image or has_reply or is_forwarded:
+        return False
+    norm = _normalize_persian(text)
+    if not norm or len(norm) > 65 or len(norm.split()) > 9:
+        return False
+    return bool(MODEL_IDENTITY_RE.fullmatch(norm))
+
+
+def _sanitize_model_leak(text: str) -> str:
+    """جایگزینی خودکار نام مدل‌های داخلی در صورت نشت اتفاقی در پاسخ"""
+    if not text:
+        return text
+    return _INTERNAL_MODEL_LEAK_RE.sub(f"مدل اختصاصی {BRAND_NAME}", text)
 
 
 def is_simple_casual_message(
@@ -137,9 +187,7 @@ def is_simple_casual_message(
     if PURE_EMOJI_RE.fullmatch(raw):
         return True
 
-    norm = raw.replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
-    norm = STRIP_PUNCT_RE.sub(" ", norm)
-    norm = re.sub(r"\s+", " ", norm).strip()
+    norm = _normalize_persian(raw)
     if not norm or len(norm) > 45 or len(norm.split()) > 6:
         return False
     return bool(SIMPLE_CASUAL_RE.fullmatch(norm))
@@ -167,7 +215,7 @@ def _get_models_for_provider(provider: dict, is_fast: bool = False) -> list[str]
     models = list(provider["models"])
     if not is_fast:
         return models
-    heavy_tags = ("argon", "astra", "pro", "opus", "sonnet", "r1", "o1", "o3")
+    heavy_tags = ("argon", "astra", "pro", "opus", "sonnet", "r1", "o1", "o3", "120b")
     fast_list = [m for m in models if not any(t in m.lower() for t in heavy_tags)]
     slow_list = [m for m in models if any(t in m.lower() for t in heavy_tags)]
     return fast_list + slow_list
@@ -415,8 +463,8 @@ def get_model_timeouts(model: str, has_image: bool, is_fast: bool = False) -> tu
         return (5.0, 12.0)
     low = model.lower()
     if any(k in low for k in ("pro", "argon", "astra", "claude")):
-        return (15.0, 35.0) if has_image else (10.0, 26.0)
-    return (12.0, 25.0) if has_image else (7.0, 18.0)
+        return (14.0, 35.0) if has_image else (8.0, 26.0)
+    return (11.0, 25.0) if has_image else (6.0, 18.0)
 
 
 async def call_model(
@@ -482,7 +530,8 @@ async def call_model(
 
                 if draft_id is not None:
                     if (now - last_edit >= DRAFT_STREAM_INTERVAL or last_edit == 0.0) and len(collected) < 3950:
-                        await send_message_draft(chat_id, draft_id, collected.replace("**", ""))
+                        safe_preview = _sanitize_model_leak(collected).replace("**", "")
+                        await send_message_draft(chat_id, draft_id, safe_preview)
                         last_edit = now
                 elif status_message is not None:
                     if (
@@ -491,7 +540,8 @@ async def call_model(
                         and len(collected) < 3900
                     ):
                         try:
-                            await status_message.edit_text(collected.replace("**", "") + " ▌")
+                            safe_preview = _sanitize_model_leak(collected).replace("**", "")
+                            await status_message.edit_text(safe_preview + " ▌")
                             last_edit = now
                         except TelegramError:
                             pass
@@ -502,7 +552,7 @@ async def call_model(
                     await close_fn()
                 except Exception:
                     pass
-        return collected
+        return _sanitize_model_leak(collected)
 
     try:
         stream_result = await asyncio.wait_for(_run_stream(), timeout=req_timeout + 10.0)
@@ -534,7 +584,7 @@ async def call_model(
     if content and content.strip():
         if first_token_event:
             first_token_event.set()
-        return content, (time.monotonic() - t1)
+        return _sanitize_model_leak(content), (time.monotonic() - t1)
     raise RuntimeError("پاسخ خالی از سرور دریافت شد.")
 
 
@@ -556,7 +606,6 @@ async def generate_ai_reply(
         return "⚠️ هیچ کلید API هوش مصنوعی در تنظیمات سرور تعریف نشده است."
 
     history = user_histories[user_id]
-    # در احوالپرسی سریع، حداکثر ۴ پیام آخر حافظه ارسال می‌شود تا سرعت به حداکثر برسد
     hist_slice = list(history)[-4:] if use_fast else list(history)
     base_messages = [{"role": "system", "content": SYSTEM_PROMPT}] + hist_slice
     current_errors: list[str] = []
@@ -961,6 +1010,25 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
         if not current_text and not img_bytes_list:
             await _safe_delete(status_message)
+            return
+
+        # سپر هویتی آنی: پاسخ فوری و قطعی به پرسش‌های «چه مدلی هستی / کی هستی»
+        if is_model_identity_question(
+            current_text,
+            has_image=bool(img_bytes_list),
+            has_reply=bool(replied),
+            is_forwarded=is_forwarded,
+        ):
+            identity_reply = (
+                f"من **مدل هوش مصنوعی اختصاصی ساخته شده توسط {BRAND_NAME}** هستم. ✨\n\n"
+                "می‌تونم در پاسخ به سؤالات، تحلیل تصاویر، تولید و ویرایش عکس، تولید ویس فارسی و ساخت موزیک اختصاصی کمکت کنم. "
+                "چطور می‌تونم امروز همراهت باشم؟"
+            )
+            history = user_histories[user_id]
+            history.append({"role": "user", "content": current_text})
+            history.append({"role": "assistant", "content": identity_reply})
+            last_success_info = "Identity Guard (Instant - 0.01s)"
+            await safe_edit_or_send(status_message, identity_reply, update, add_tts_button=True)
             return
 
         # تشخیص سریع احوالپرسی بدون صدا زدن مسیریاب
