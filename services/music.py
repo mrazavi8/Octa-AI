@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 import os
+import re
 import tempfile
 import time
 import httpx
@@ -39,10 +40,24 @@ def _load_spaces() -> list[str]:
 HF_TOKEN_POOL: list[str] = _load_tokens()
 HF_SPACES: list[str] = _load_spaces()
 HF_MUSIC_API_NAME: str = clean_env("HF_MUSIC_API_NAME")
-MUSIC_DURATION: int = int(clean_env("MUSIC_DURATION", "60") or "60")
+MUSIC_DURATION: int = int(clean_env("MUSIC_DURATION", "30") or "30")
 
 _rr_index: int = 0
 _cooldowns: dict[str, float] = {}
+
+
+def _format_wait_fa(secs: int) -> str:
+    mins = max(1, (secs + 59) // 60)
+    if mins < 60:
+        return f"{mins} دقیقه"
+    hrs, rem_m = divmod(mins, 60)
+    return f"{hrs} ساعت و {rem_m} دقیقه" if rem_m else f"{hrs} ساعت"
+
+
+def _soonest_wait_text() -> str:
+    now = time.monotonic()
+    rem = [int(t - now) for t in _cooldowns.values() if t > now]
+    return _format_wait_fa(min(rem)) if rem else "ساعتی"
 
 
 def get_music_pool_status() -> str:
@@ -50,7 +65,11 @@ def get_music_pool_status() -> str:
         return "❌ هیچ توکنی در HF_TOKENS تعریف نشده"
     now = time.monotonic()
     ready = sum(1 for t in HF_TOKEN_POOL if _cooldowns.get(t, 0) <= now)
-    return f"✅ {ready} اکانت آماده | ⏳ {len(HF_TOKEN_POOL) - ready} در استراحت (کل: {len(HF_TOKEN_POOL)})"
+    cooling = len(HF_TOKEN_POOL) - ready
+    base = f"✅ {ready} اکانت آماده | ⏳ {cooling} در استراحت (کل: {len(HF_TOKEN_POOL)})"
+    if ready == 0 and cooling > 0:
+        base += f" | شارژ بعدی: {_soonest_wait_text()}"
+    return base
 
 
 def _get_ordered_tokens() -> list[tuple[int, str]]:
@@ -71,6 +90,24 @@ def _get_ordered_tokens() -> list[tuple[int, str]]:
 def _is_quota_error(err_text: str) -> bool:
     low = err_text.lower()
     return any(k in low for k in ("quota", "zerogpu", "429", "rate limit", "exceeded", "too many"))
+
+
+def _parse_quota_wait(err_text: str) -> int:
+    """استخراج زمان دقیق شارژ مجدد از پیام خطای ZeroGPU"""
+    m = re.search(r"(\d{1,2}):(\d{2}):(\d{2})", err_text)
+    if m:
+        secs = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+        return max(300, min(secs, 86400))
+    m_min = re.search(r"(\d+)\s*min", err_text, re.IGNORECASE)
+    if m_min:
+        return max(300, min(int(m_min.group(1)) * 60, 86400))
+    return COOLDOWN_SECONDS
+
+
+def _parse_quota_left(err_text: str) -> int | None:
+    """استخراج ثانیه‌های باقی‌مانده سهمیه ZeroGPU از متن خطا"""
+    m = re.search(r"vs\.\s*(\d+)s\s*left", err_text, re.IGNORECASE)
+    return int(m.group(1)) if m else None
 
 
 def _detect_audio_ext(data: bytes) -> str | None:
@@ -314,9 +351,13 @@ def _collect_stream_audio(client: Client, mode: str, ident: str | int, params: l
 def _sync_generate_flash(prompt: str, lyrics: str, duration: int) -> tuple[bytes, str, str]:
     tokens = _get_ordered_tokens()
     if not tokens:
-        raise RuntimeError("سهمیه همه اکانت‌های ساخت موزیک موقتاً پر شده است؛ لطفاً ساعتی دیگر امتحان کنید.")
+        raise RuntimeError(
+            f"⏳ سهمیه سرورهای ساخت موزیک موقتاً پر شده است؛ لطفاً حدود {_soonest_wait_text()} دیگر دوباره امتحان کنید."
+        )
 
     errors: list[str] = []
+    quota_hits = 0
+
     for space_id in HF_SPACES:
         short_sp = space_id.split("/")[-1]
         for acc_num, tok in tokens:
@@ -334,22 +375,52 @@ def _sync_generate_flash(prompt: str, lyrics: str, duration: int) -> tuple[bytes
                     api_info = client.view_api(return_format="dict")
 
                 mode, ident, params = _pick_endpoint(api_info, space_id)
-                audio_bytes, ext = _collect_stream_audio(client, mode, ident, params, prompt, lyrics, duration, tok)
-                logger.info("Music generated via %s Acc#%d: %.2f MB (%s)", short_sp, acc_num, len(audio_bytes) / 1048576, ext)
-                return audio_bytes, ext, f"{short_sp} (Acc #{acc_num})"
+
+                try:
+                    audio_bytes, ext = _collect_stream_audio(client, mode, ident, params, prompt, lyrics, duration, tok)
+                    used_dur = duration
+                except Exception as inner_exc:
+                    inner_s = str(inner_exc)
+                    left_s = _parse_quota_left(inner_s) if _is_quota_error(inner_s) else None
+                    # اگر اکانت هنوز حداقل ۴۵ ثانیه سهمیه داشت، یک‌بار با ۲۵ ثانیه امتحان کن تا سهمیه هدر نرود
+                    if left_s is not None and left_s >= 45 and duration > 25:
+                        logger.info("Retrying %s Acc#%d with 25s (%ds quota left)", short_sp, acc_num, left_s)
+                        audio_bytes, ext = _collect_stream_audio(client, mode, ident, params, prompt, lyrics, 25, tok)
+                        used_dur = 25
+                    else:
+                        raise
+
+                logger.info(
+                    "Music generated via %s Acc#%d (%ds): %.2f MB (%s)",
+                    short_sp, acc_num, used_dur, len(audio_bytes) / 1048576, ext,
+                )
+                return audio_bytes, ext, f"{short_sp} (Acc #{acc_num} - {used_dur}s)"
+
             except _SpaceUnavailableError as exc:
                 errors.append(str(exc))
                 break
             except Exception as exc:
                 err_s = str(exc)
                 logger.warning("Music fail [%s | Acc #%d]: %s", space_id, acc_num, err_s[:200])
-                errors.append(f"{short_sp}#A{acc_num}: {err_s[:80]}")
                 if _is_quota_error(err_s):
-                    _cooldowns[tok] = time.monotonic() + COOLDOWN_SECONDS
+                    wait_sec = _parse_quota_wait(err_s)
+                    _cooldowns[tok] = time.monotonic() + wait_sec
+                    quota_hits += 1
+                    errors.append(f"{short_sp}#A{acc_num}: quota ({_format_wait_fa(wait_sec)})")
                     continue
+                errors.append(f"{short_sp}#A{acc_num}: {err_s[:80]}")
                 if any(k in err_s.lower() for k in ("404", "repositorynotfound", "not found", "sleeping", "paused")):
                     break
                 continue
+
+        # اگر همه اکانت‌ها در استراحت رفتند، چک کردن Space بعدی بی‌فایده است
+        if all(_cooldowns.get(t, 0) > time.monotonic() for t in HF_TOKEN_POOL):
+            break
+
+    if quota_hits > 0 and all(_cooldowns.get(t, 0) > time.monotonic() for t in HF_TOKEN_POOL):
+        raise RuntimeError(
+            f"⏳ سهمیه سرورهای ساخت موزیک در حال حاضر پر شده است؛ لطفاً حدود {_soonest_wait_text()} دیگر دوباره امتحان کنید."
+        )
 
     raise RuntimeError(f"ساخت موزیک ناموفق بود ({' | '.join(errors[-2:])[:160]})")
 
