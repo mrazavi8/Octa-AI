@@ -69,6 +69,7 @@ NON_RETRY_STREAM_ERRORS = (
 )
 
 TEHRAN_TZ = datetime.timezone(datetime.timedelta(hours=3, minutes=30))
+BOT_USERNAME = "@AIOctabot"
 
 user_histories: dict[int, deque] = defaultdict(lambda: deque(maxlen=MAX_HISTORY))
 disabled_models: set[tuple[str, str]] = set()
@@ -738,17 +739,30 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     status_message,
                     "🎵 در حال ساخت موزیک اختصاصی (حدود ۳۰ تا ۹۰ ثانیه زمان می‌برد)...",
                 )
-                music_bytes, ext, tags, engine_info = await generate_music(
+                music_bytes, ext, _, engine_info = await generate_music(
                     payload, route["music_style"], route["lyrics"]
                 )
                 last_success_info = f"Music ({engine_info})"
-                quota_note = "" if left > 100 else f"\n🎧 سهمیه باقی‌مانده امروز شما: {left} آهنگ"
+
+                req_preview = html.escape((payload or current_text)[:120])
+                caption_lines = [
+                    "🎵 <b>موزیک اختصاصی شما آماده شد!</b>",
+                    f"🎼 <b>درخواست:</b> {req_preview}",
+                    f"✨ <b>ساخته شده توسط:</b> {html.escape(BRAND_NAME)}",
+                ]
+                if left <= 100:
+                    caption_lines.append(f"🎧 <b>سهمیه باقی‌مانده امروز:</b> {left} آهنگ")
+                caption_lines.append(f"\n🤖 {BOT_USERNAME}")
+                music_caption = "\n".join(caption_lines)
+
                 await _tg_retry(
                     lambda: msg.reply_audio(
                         audio=io.BytesIO(music_bytes),
-                        filename=f"octa_music{ext}",
-                        title=f"موزیک اختصاصی {BRAND_NAME}",
-                        caption=f"🎵 سبک: {tags[:140]}{quota_note}",
+                        filename=f"octa_studio_music{ext}",
+                        title=f"ساخته شده توسط {BRAND_NAME}",
+                        performer=BOT_USERNAME,
+                        caption=music_caption,
+                        parse_mode=ParseMode.HTML,
                         reply_to_message_id=msg.message_id,
                         write_timeout=120,
                         read_timeout=60,
