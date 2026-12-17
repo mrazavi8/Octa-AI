@@ -18,7 +18,7 @@ from openai import (
     PermissionDeniedError,
     RateLimitError,
 )
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Message, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import (
@@ -48,6 +48,7 @@ from config import (
     mask_key,
 )
 from services.audio import generate_persian_voice, transcribe_voice
+from services.image_search import get_image_search_status, search_and_download_images
 from services.media import edit_image, generate_image
 from services.music import generate_music, get_music_pool_status
 from services.router import route_intent
@@ -90,7 +91,6 @@ AUTH_COOLDOWN_SECONDS = 3600      # ۱ ساعت استراحت برای خطای
 CHAT_PROVIDER_ORDER = os.getenv("CHAT_PROVIDER_ORDER", "tooken,groq,gemini").strip().strip('"').strip("'")
 FAST_CHAT_PROVIDER_ORDER = os.getenv("FAST_CHAT_PROVIDER_ORDER", "groq,gemini,tooken").strip().strip('"').strip("'")
 
-# عبارات مجاز برای مسیر سریع (لیست سفید سخت‌گیرانه؛ بدون کلمات تأیید مثل «بله/باشه» برای حفظ کیفیت چت‌های چندمرحله‌ای)
 _CASUAL_PHRASES = (
     r"سلام", r"سلوم", r"سلامتی", r"علیکم(?:\s+السلام)?", r"درود",
     r"صبح\s*بخیر", r"ظهر\s*بخیر", r"عصر\s*بخیر", r"شب\s*بخیر", r"وقت\s*بخیر", r"خسته\s*نباش(?:ی|ید)",
@@ -112,7 +112,6 @@ SIMPLE_CASUAL_RE = re.compile(
 PURE_EMOJI_RE = re.compile(r"^[\s\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]+$")
 STRIP_PUNCT_RE = re.compile(r"[؟?!.,،؛:…~_\-()\[\]«»\"'❤️🙏👋😊🌹🔥👍👌]+")
 
-# تشخیص دقیق پرسش‌های مستقیم درباره نام مدل و سازنده ربات
 MODEL_IDENTITY_RE = re.compile(
     r"^(?:"
     r"(?:تو\s+|شما\s+)?(?:چه|کدوم|کدام)\s*(?:مدل|مدلی|ورژن|نسخه|موتور|هوش\s*مصنوعی)(?:\s*(?:ای|ی|هستی|هستید|داری|دارید))?"
@@ -128,7 +127,6 @@ MODEL_IDENTITY_RE = re.compile(
     re.IGNORECASE,
 )
 
-# پاک‌سازی خودکار نام مدل‌های داخلی در صورت نشت از سرور واسط
 _INTERNAL_MODEL_LEAK_RE = re.compile(
     r"\b(?:gpt-?6\.2-?astra|gemini-?4-?argon|gemini-?3\.8-?flash|gemini-?2\.5-?flash|gemini-?flash-?latest|"
     r"deepseek-?v4\.1-?flash|claude-?haiku-?5\.5|qwen/?qwen3\.8-?27b|openai/?gpt-?oss-?(?:20b|120b)|tooken\.?club)\b",
@@ -158,7 +156,6 @@ def is_model_identity_question(
     has_reply: bool,
     is_forwarded: bool,
 ) -> bool:
-    """تشخیص پرسش‌های مستقیم کاربر درباره نام مدل یا سازنده ربات"""
     if has_image or has_reply or is_forwarded:
         return False
     norm = _normalize_persian(text)
@@ -168,7 +165,6 @@ def is_model_identity_question(
 
 
 def _sanitize_model_leak(text: str) -> str:
-    """جایگزینی خودکار نام مدل‌های داخلی در صورت نشت اتفاقی در پاسخ"""
     if not text:
         return text
     return _INTERNAL_MODEL_LEAK_RE.sub(f"مدل اختصاصی {BRAND_NAME}", text)
@@ -180,7 +176,6 @@ def is_simple_casual_message(
     has_reply: bool,
     is_forwarded: bool,
 ) -> bool:
-    """تشخیص سخت‌گیرانه پیام‌های صرفاً احوالپرسی/تشکر برای پاسخ سریع بدون کاهش دقت سؤالات واقعی"""
     if has_image or has_reply or is_forwarded:
         return False
     raw = (text or "").strip()
@@ -196,7 +191,6 @@ def is_simple_casual_message(
 
 
 def _get_ordered_providers(is_fast: bool = False) -> list[dict]:
-    """مرتب‌سازی سرویس‌های چت بر اساس مسیر سریع یا تخصصی"""
     raw_order = FAST_CHAT_PROVIDER_ORDER if is_fast else CHAT_PROVIDER_ORDER
     order_tokens = [t.strip().lower() for t in raw_order.split(",") if t.strip()]
     if not order_tokens:
@@ -213,7 +207,6 @@ def _get_ordered_providers(is_fast: bool = False) -> list[dict]:
 
 
 def _get_models_for_provider(provider: dict, is_fast: bool = False) -> list[str]:
-    """در مسیر تخصصی ترتیب اصلی حفظ می‌شود؛ در مسیر سریع مدل‌های سنگین به انتهای صف می‌روند"""
     models = list(provider["models"])
     if not is_fast:
         return models
@@ -224,7 +217,6 @@ def _get_models_for_provider(provider: dict, is_fast: bool = False) -> list[str]
 
 
 def _get_draft_http() -> httpx.AsyncClient:
-    """کلاینت پایدار Keep-Alive برای ارسال فوق‌سریع sendMessageDraft"""
     global _draft_http
     if _draft_http is None or _draft_http.is_closed:
         _draft_http = httpx.AsyncClient(
@@ -235,7 +227,6 @@ def _get_draft_http() -> httpx.AsyncClient:
 
 
 async def send_message_draft(chat_id: int, draft_id: int, text: str) -> bool:
-    """فراخوانی مستقیم متد بومی sendMessageDraft تلگرام (انیمیشن درخشان Thinking و تایپ زنده)"""
     if not TELEGRAM_BOT_TOKEN or not text:
         return False
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessageDraft"
@@ -260,13 +251,11 @@ async def send_message_draft(chat_id: int, draft_id: int, text: str) -> bool:
 
 
 def _fire_and_forget(coro) -> None:
-    """اجرای تسک‌های پس‌زمینه بدون ایجاد تأخیر در پاسخ"""
     task = asyncio.create_task(coro)
     task.add_done_callback(lambda t: t.exception() if not t.cancelled() and t.exception() else None)
 
 
 async def _tg_retry(coro_factory, retries: int = 3):
-    """تلاش مجدد خودکار در صورت خطای موقت شبکه یا Timeout با تلگرام"""
     last_exc = None
     for attempt in range(retries):
         try:
@@ -303,7 +292,6 @@ async def _safe_delete(msg: Message | None) -> None:
 
 
 def markdown_to_telegram_html(text: str) -> str:
-    """تبدیل ایمن Markdown به HTML استاندارد تلگرام"""
     code_blocks: list[str] = []
     inline_codes: list[str] = []
 
@@ -460,7 +448,6 @@ async def download_tg_bytes(file_obj) -> bytes:
 
 
 def get_model_timeouts(model: str, has_image: bool, is_fast: bool = False) -> tuple[float, float]:
-    """برگرداندن (تایم‌اوت شروع اولین کلمه، تایم‌اوت کل پاسخ)"""
     if is_fast:
         return (5.0, 12.0)
     low = model.lower()
@@ -608,7 +595,6 @@ async def generate_ai_reply(
     if not ordered:
         return "⚠️ هیچ کلید API هوش مصنوعی در تنظیمات سرور تعریف نشده است."
 
-    # استفاده از کل حافظه فعال تا سقف MAX_HISTORY بدون برش اضافه
     base_messages = [{"role": "system", "content": SYSTEM_PROMPT}] + list(history)
     current_errors: list[str] = []
 
@@ -701,6 +687,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"من دستیار هوش مصنوعی چندرسانه‌ای <b>{html.escape(BRAND_NAME)}</b> هستم.\n\n"
         "کارهایی که می‌تونی همین الان از من بخوای:\n"
         "• 💬 <b>گفت‌وگو و تحلیل تصویر:</b> هر سؤال متنی، پیام فورواردی یا عکسی بفرست.\n"
+        "• 🔎 <b>جستجو و ارسال عکس واقعی:</b> عکس هر محصول، برند یا مدلی رو بخوای از گوگل برات پیدا می‌کنم و می‌فرستم.\n"
         "• 🎤 <b>درک ویس:</b> ویس بفرست تا بفهمم و جواب بدم (حتی با ریپلای ویس روی عکس!).\n"
         "• 🎨 <b>ساخت و ادیت عکس:</b> بگو چی طراحی کنم یا روی عکست ریپلای کن و تغییرش رو بگو.\n"
         "• 🔊 <b>تولید ویس فارسی:</b> بنویس «این متنو برام بخون» یا دکمه زیر پیام‌ها رو بزن.\n"
@@ -764,6 +751,7 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     cf_status = "✅ فعال" if (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN) else "❌ غیرفعال"
     blaze_status = f"✅ فعال [{mask_key(BLAZE_API_KEY)}]" if BLAZE_API_KEY else "⚪ تنظیم نشده"
     hf_status = get_music_pool_status()
+    img_search_status = get_image_search_status()
     users_total = await get_users_count()
     storage_status = get_storage_status()
     errors_text = "\n".join(f"• {e}" for e in last_errors[-6:]) if last_errors else "خطایی ثبت نشده است."
@@ -775,6 +763,7 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"<b>سرویس‌های چندرسانه‌ای:</b>\n"
         f"• Cloudflare Image/Edit: {cf_status}\n"
         f"• BlazeAPI Failover: {blaze_status}\n"
+        f"• Google Image Search: {html.escape(img_search_status)}\n"
         f"• HuggingFace Music: {html.escape(hf_status)}\n\n"
         f"<b>دیتابیس و کاربران:</b>\n"
         f"• وضعیت حافظه: {html.escape(storage_status)}\n"
@@ -793,7 +782,6 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """ارسال همگانی به تمام کاربران ثبت‌شده (با ریپلای روی هر نوع پیام یا متن مستقیم)"""
     global _broadcast_running
     msg = update.message
     if not msg:
@@ -1016,10 +1004,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await _safe_delete(status_message)
             return
 
-        # بارگذاری حافظه گفت‌وگو (در پیام‌های بعدی آنی از RAM خوانده می‌شود)
         history = await load_user_history(user_id)
 
-        # سپر هویتی آنی: پاسخ فوری و قطعی به پرسش‌های «چه مدلی هستی / کی هستی»
+        # سپر هویتی آنی
         if is_model_identity_question(
             current_text,
             has_image=bool(img_bytes_list),
@@ -1028,7 +1015,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         ):
             identity_reply = (
                 f"من **مدل هوش مصنوعی اختصاصی ساخته شده توسط {BRAND_NAME}** هستم. ✨\n\n"
-                "می‌تونم در پاسخ به سؤالات، تحلیل تصاویر، تولید و ویرایش عکس، تولید ویس فارسی و ساخت موزیک اختصاصی کمکت کنم. "
+                "می‌تونم در پاسخ به سؤالات، تحلیل تصاویر، جستجو و ارسال عکس‌های واقعی، تولید و ویرایش عکس، تولید ویس فارسی و ساخت موزیک اختصاصی کمکت کنم. "
                 "چطور می‌تونم امروز همراهت باشم؟"
             )
             history.append({"role": "user", "content": current_text})
@@ -1038,7 +1025,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await safe_edit_or_send(status_message, identity_reply, update, add_tts_button=True)
             return
 
-        # تشخیص سریع احوالپرسی بدون صدا زدن مسیریاب
         is_fast_chat = is_simple_casual_message(
             current_text,
             has_image=bool(img_bytes_list),
@@ -1049,7 +1035,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if is_fast_chat:
             intent = "chat"
             payload = current_text
-            route = {"intent": "chat", "payload": current_text, "voice_gender": "female", "music_style": "", "lyrics": ""}
+            route = {
+                "intent": "chat",
+                "payload": current_text,
+                "search_queries": [],
+                "voice_gender": "female",
+                "music_style": "",
+                "lyrics": "",
+            }
         else:
             route_input = current_text or "لطفاً این تصویر را بررسی و تحلیل کن."
             route = await route_intent(
@@ -1060,7 +1053,74 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             intent = route["intent"]
             payload = route["payload"]
 
-        # --- مسیر A: تولید عکس ---
+        # --- مسیر 0: جستجو و دانلود مستقیم عکس واقعی از گوگل ---
+        if intent == "search_image":
+            queries = route.get("search_queries") or ([payload] if payload else [])
+            _fire_and_forget(context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO))
+            await _ensure_status("🔎 در حال جستجو و دانلود عکس‌های باکیفیت...")
+
+            photos, engine = await search_and_download_images(queries)
+            if not photos:
+                await _ensure_status(
+                    "نتونستم عکس باکیفیتی برای این مورد دانلود کنم؛ لطفاً اسم دقیق محصول یا موضوع رو واضح‌تر بنویس تا دوباره بگردم."
+                )
+                return
+
+            unique_labels: list[str] = []
+            for p in photos:
+                q_lbl = p["query"]
+                if q_lbl not in unique_labels:
+                    unique_labels.append(q_lbl)
+
+            if len(unique_labels) == 1:
+                album_caption = f"📸 <b>{html.escape(unique_labels[0])}</b>\n🤖 {BOT_USERNAME}"
+            else:
+                lines = [f"{idx}. {html.escape(lbl)}" for idx, lbl in enumerate(unique_labels, start=1)]
+                album_caption = "📸 <b>تصاویر درخواستی (به ترتیب):</b>\n" + "\n".join(lines) + f"\n\n🤖 {BOT_USERNAME}"
+
+            if len(photos) == 1:
+                await _tg_retry(
+                    lambda: msg.reply_photo(
+                        photo=io.BytesIO(photos[0]["bytes"]),
+                        caption=album_caption[:1024],
+                        parse_mode=ParseMode.HTML,
+                        reply_to_message_id=msg.message_id,
+                        write_timeout=90,
+                        read_timeout=60,
+                    ),
+                    retries=3,
+                )
+            else:
+                await _tg_retry(
+                    lambda: msg.reply_media_group(
+                        media=[
+                            InputMediaPhoto(
+                                media=io.BytesIO(p["bytes"]),
+                                caption=album_caption[:1024] if idx == 0 else None,
+                                parse_mode=ParseMode.HTML if idx == 0 else None,
+                            )
+                            for idx, p in enumerate(photos[:10])
+                        ],
+                        reply_to_message_id=msg.message_id,
+                        write_timeout=90,
+                        read_timeout=60,
+                    ),
+                    retries=3,
+                )
+
+            await _safe_delete(status_message)
+            last_success_info = f"Image Search ({engine} - {len(photos)} عکس)"
+
+            # ثبت در حافظه چت تا سؤالات بعدی کاربر درباره همین عکس‌ها دقیق جواب داده شود
+            history.append({"role": "user", "content": current_text})
+            history.append({
+                "role": "assistant",
+                "content": f"[تصاویر واقعی از گوگل برای این موارد دانلود و ارسال شد: {', '.join(unique_labels)}]",
+            })
+            _fire_and_forget(save_user_history(user_id, list(history)))
+            return
+
+        # --- مسیر A: تولید عکس با هوش مصنوعی ---
         if intent == "generate_image":
             ok, left = await check_and_increment_quota(user_id, "image", DAILY_IMAGE_LIMIT)
             if not ok:
