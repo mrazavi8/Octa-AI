@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 import os
+import tempfile
 import time
 import httpx
 from gradio_client import Client
@@ -13,6 +14,7 @@ from services.media import enhance_prompt_to_english
 logger = logging.getLogger(__name__)
 
 COOLDOWN_SECONDS = 3600
+ATTEMPT_TIMEOUT = 110
 AUDIO_EXTS = (".wav", ".mp3", ".flac", ".ogg", ".m4a")
 
 
@@ -114,9 +116,7 @@ def _try_decode_b64(s: str) -> tuple[bytes, str] | None:
 def _extract_audio(obj, token: str, base_url: str) -> tuple[bytes, str] | None:
     if isinstance(obj, bytes) and len(obj) > 1024:
         ext = _detect_audio_ext(obj)
-        if ext:
-            return obj, ext
-        return None
+        return (obj, ext) if ext else None
 
     if isinstance(obj, str):
         s = obj.strip()
@@ -158,8 +158,7 @@ def _extract_audio(obj, token: str, base_url: str) -> tuple[bytes, str] | None:
                 r = httpx.get(url, headers={"Authorization": f"Bearer {token}"}, timeout=60.0, follow_redirects=True)
                 if r.status_code == 200 and len(r.content) > 2048:
                     ext = _detect_audio_ext(r.content) or next((e for e in AUDIO_EXTS if e in low), None)
-                    ctype = r.headers.get("content-type", "").lower()
-                    if ext or ctype.startswith("audio/"):
+                    if ext or r.headers.get("content-type", "").lower().startswith("audio/"):
                         return r.content, ext or ".wav"
             except Exception as exc:
                 logger.warning("Audio URL fetch failed (%s): %s", url[:80], exc)
@@ -228,7 +227,6 @@ def _pick_endpoint(api_info: dict, space_id: str) -> tuple[str, str | int, list[
 
     candidates.sort(key=lambda x: x[0], reverse=True)
     _, mode, ident, params = candidates[0]
-    logger.info("Picked %s -> %s=%s (score=%d)", space_id, mode, ident, candidates[0][0])
     return mode, ident, params
 
 
@@ -271,42 +269,42 @@ def _collect_stream_audio(client: Client, mode: str, ident: str | int, params: l
     else:
         job = client.submit(*args, fn_index=int(ident))
 
+    t0 = time.monotonic()
+    while not job.done():
+        if time.monotonic() - t0 > ATTEMPT_TIMEOUT:
+            try:
+                job.cancel()
+            except Exception:
+                pass
+            raise RuntimeError(f"HF Space timeout ({ATTEMPT_TIMEOUT}s)")
+        time.sleep(0.5)
+
+    outs_attr = getattr(job, "outputs", None)
+    raw_items = list(outs_attr() if callable(outs_attr) else (outs_attr or []))
+
+    final_res = None
+    try:
+        final_res = job.result(timeout=5)
+    except Exception:
+        if not raw_items:
+            raise
+
+    if final_res is not None and (not raw_items or raw_items[-1] != final_res):
+        raw_items.append(final_res)
+
     base_url = str(getattr(client, "src", "") or "")
     found: list[tuple[bytes, str]] = []
     samples: list[str] = []
-    t0 = time.monotonic()
-
-    try:
-        for item in job:
-            if time.monotonic() - t0 > 155:
-                try:
-                    job.cancel()
-                except Exception:
-                    pass
-                break
-            hit = _extract_audio(item, token, base_url)
-            if hit:
-                found.append(hit)
-            else:
-                samples.append(repr(item)[:100])
-    except Exception:
-        if not found:
-            raise
-
-    if not found:
-        try:
-            final_res = job.result(timeout=5)
-            hit = _extract_audio(final_res, token, base_url)
-            if hit:
-                found.append(hit)
-            else:
-                samples.append(repr(final_res)[:100])
-        except Exception:
-            pass
+    for item in raw_items:
+        hit = _extract_audio(item, token, base_url)
+        if hit:
+            found.append(hit)
+        else:
+            samples.append(repr(item)[:90])
 
     if not found:
         sample_str = " | ".join(samples[-2:]) if samples else "empty"
-        raise RuntimeError(f"No audio in output; got: {sample_str[:120]}")
+        raise RuntimeError(f"No audio in output; got: {sample_str[:110]}")
 
     if len(found) >= 3 and all(ext == ".mp3" for _, ext in found) and len(found[-1][0]) < len(found[0][0]) * 1.5:
         return b"".join(b for b, _ in found), ".mp3"
@@ -337,14 +335,15 @@ def _sync_generate_flash(prompt: str, lyrics: str, duration: int) -> tuple[bytes
 
                 mode, ident, params = _pick_endpoint(api_info, space_id)
                 audio_bytes, ext = _collect_stream_audio(client, mode, ident, params, prompt, lyrics, duration, tok)
+                logger.info("Music generated via %s Acc#%d: %.2f MB (%s)", short_sp, acc_num, len(audio_bytes) / 1048576, ext)
                 return audio_bytes, ext, f"{short_sp} (Acc #{acc_num})"
             except _SpaceUnavailableError as exc:
                 errors.append(str(exc))
                 break
             except Exception as exc:
                 err_s = str(exc)
-                logger.warning("Music fail [%s | Acc #%d]: %s", space_id, acc_num, err_s[:220])
-                errors.append(f"{short_sp}#A{acc_num}: {err_s[:90]}")
+                logger.warning("Music fail [%s | Acc #%d]: %s", space_id, acc_num, err_s[:200])
+                errors.append(f"{short_sp}#A{acc_num}: {err_s[:80]}")
                 if _is_quota_error(err_s):
                     _cooldowns[tok] = time.monotonic() + COOLDOWN_SECONDS
                     continue
@@ -352,7 +351,47 @@ def _sync_generate_flash(prompt: str, lyrics: str, duration: int) -> tuple[bytes
                     break
                 continue
 
-    raise RuntimeError(f"ساخت موزیک ناموفق بود ({' | '.join(errors[-2:])[:170]})")
+    raise RuntimeError(f"ساخت موزیک ناموفق بود ({' | '.join(errors[-2:])[:160]})")
+
+
+async def _compress_to_mp3(raw_bytes: bytes, ext: str) -> tuple[bytes, str]:
+    """فشرده‌سازی خودکار فایل‌های حجیم WAV/FLAC به MP3 باکیفیت ۱۹۲kbps برای ارسال سریع به تلگرام"""
+    if ext == ".mp3" and len(raw_bytes) <= 6 * 1024 * 1024:
+        return raw_bytes, ".mp3"
+
+    in_path, out_path = "", ""
+    try:
+        with tempfile.NamedTemporaryFile(suffix=ext or ".wav", dir="/tmp", delete=False) as f:
+            f.write(raw_bytes)
+            in_path = f.name
+        out_path = f"{in_path}.mp3"
+
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-i", in_path,
+            "-vn", "-c:a", "libmp3lame", "-b:a", "192k", "-ar", "44100",
+            out_path,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=45.0)
+        if proc.returncode == 0 and os.path.exists(out_path):
+            with open(out_path, "rb") as f_out:
+                mp3_data = f_out.read()
+            if len(mp3_data) > 4096:
+                logger.info("Compressed music %.2f MB -> %.2f MB (.mp3)", len(raw_bytes) / 1048576, len(mp3_data) / 1048576)
+                return mp3_data, ".mp3"
+        logger.warning("ffmpeg mp3 encode failed: %s", stderr.decode(errors="ignore")[:150])
+    except Exception as exc:
+        logger.warning("MP3 compression skipped: %s", exc)
+    finally:
+        for p in (in_path, out_path):
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+    return raw_bytes, ext
 
 
 async def generate_music(user_prompt: str, style_tags: str = "", lyrics: str = "") -> tuple[bytes, str, str, str]:
@@ -362,8 +401,9 @@ async def generate_music(user_prompt: str, style_tags: str = "", lyrics: str = "
     clean_lyrics = "" if lyrics.strip().lower() in ("", "[instrumental]", "instrumental") else lyrics.strip()
     audio_bytes, ext, info = await asyncio.wait_for(
         asyncio.to_thread(_sync_generate_flash, desc, clean_lyrics, MUSIC_DURATION),
-        timeout=180.0,
+        timeout=240.0,
     )
+    audio_bytes, ext = await _compress_to_mp3(audio_bytes, ext)
     return audio_bytes, ext, desc, info
 
 # END_OF_MUSIC_FILE
