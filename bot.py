@@ -80,9 +80,35 @@ NON_RETRY_STREAM_ERRORS = (
 
 BOT_USERNAME = "@AIOctabot"
 DRAFT_STREAM_INTERVAL = 0.25
-MODEL_COOLDOWN_SECONDS = 900      # ۱۵ دقیقه استراحت برای مدل‌های تایم‌اوت یا خطادار
-AUTH_COOLDOWN_SECONDS = 3600      # ۱ ساعت استراحت برای خطای کلید/دسترسی
-CHAT_PROVIDER_ORDER = os.getenv("CHAT_PROVIDER_ORDER", "gemini,tooken,groq").strip().strip('"').strip("'")
+MODEL_COOLDOWN_SECONDS = 900      # ۱۵ دقیقه استراحت برای مدل‌های تایم‌اوت یا شلوغ
+AUTH_COOLDOWN_SECONDS = 3600      # ۱ ساعت استراحت برای خطای احراز هویت
+
+# اولویت مسیر تخصصی (سؤالات اصلی) و مسیر سریع (احوالپرسی و تشکر)
+CHAT_PROVIDER_ORDER = os.getenv("CHAT_PROVIDER_ORDER", "tooken,gemini,groq").strip().strip('"').strip("'")
+FAST_CHAT_PROVIDER_ORDER = os.getenv("FAST_CHAT_PROVIDER_ORDER", "gemini,groq,tooken").strip().strip('"').strip("'")
+
+# عبارات مجاز برای مسیر سریع (لیست سفید سخت‌گیرانه؛ بدون کلمات تأیید مثل «بله/باشه» برای حفظ کیفیت چت‌های چندمرحله‌ای)
+_CASUAL_PHRASES = (
+    r"سلام", r"سلوم", r"سلامتی", r"علیکم(?:\s+السلام)?", r"درود",
+    r"صبح\s*بخیر", r"ظهر\s*بخیر", r"عصر\s*بخیر", r"شب\s*بخیر", r"وقت\s*بخیر", r"خسته\s*نباش(?:ی|ید)",
+    r"خوب(?:ی|ین|ید)", r"خوش(?:ی|ید)", r"چطور(?:ی|ین|ید)", r"حالت(?:ون)?\s*چطوره",
+    r"چه\s*خبر(?:ا)?", r"چخبر(?:ا)?", r"اوضاع\s*چطوره", r"هست(?:ی|ین|ید)", r"بیدار(?:ی|ین|ید)", r"اینجای(?:ی|ید)",
+    r"مرسی", r"ممنون(?:م)?", r"متشکر(?:م)?", r"تشکر", r"سپاس(?:گزارم)?",
+    r"دمت\s*گرم", r"دستت\s*درد\s*نکنه", r"قربونت", r"فدات", r"عالی(?:ه|\s*بود)?", r"ایول", r"آفرین", r"باریکلا",
+    r"خداحافظ", r"خدانگهدار", r"بای(?:\s*بای)?", r"فعلا", r"شب\s*خوش", r"روز\s*خوش",
+    r"تست", r"test", r"ping", r"الو", r"های", r"هی", r"هلو",
+    r"hi", r"hello", r"hey", r"salam", r"dorood", r"good\s*(?:morning|afternoon|evening|night)",
+    r"how\s*are\s*you", r"what'?s\s*up", r"sup", r"thanks?", r"thank\s*you", r"thx", r"bye", r"goodbye",
+    r"اسمت\s*چیه", r"کی\s*هستی", r"چی\s*هستی",
+    r"عزیزم", r"رفیق", r"دوست\s*عزیز", r"ربات", r"هوش\s*مصنوعی", r"اکتا",
+)
+_CASUAL_UNIT = f"(?:{'|'.join(_CASUAL_PHRASES)})"
+SIMPLE_CASUAL_RE = re.compile(
+    rf"^{_CASUAL_UNIT}(?:(?:\s+و\s+|\s+){_CASUAL_UNIT}){{0,3}}$",
+    re.IGNORECASE,
+)
+PURE_EMOJI_RE = re.compile(r"^[\s\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]+$")
+STRIP_PUNCT_RE = re.compile(r"[؟?!.,،؛:…~_\-()\[\]«»\"'❤️🙏👋😊🌹🔥👍👌]+")
 
 user_histories: dict[int, deque] = defaultdict(lambda: deque(maxlen=MAX_HISTORY))
 disabled_models: set[tuple[str, str]] = set()
@@ -96,9 +122,33 @@ _broadcast_running: bool = False
 _draft_http: httpx.AsyncClient | None = None
 
 
-def _get_ordered_providers() -> list[dict]:
-    """مرتب‌سازی سرویس‌های چت بر اساس متغیر CHAT_PROVIDER_ORDER در Railway"""
-    order_tokens = [t.strip().lower() for t in CHAT_PROVIDER_ORDER.split(",") if t.strip()]
+def is_simple_casual_message(
+    text: str,
+    has_image: bool,
+    has_reply: bool,
+    is_forwarded: bool,
+) -> bool:
+    """تشخیص سخت‌گیرانه پیام‌های صرفاً احوالپرسی/تشکر برای پاسخ سریع بدون کاهش دقت سؤالات واقعی"""
+    if has_image or has_reply or is_forwarded:
+        return False
+    raw = (text or "").strip()
+    if not raw or len(raw) > 55:
+        return False
+    if PURE_EMOJI_RE.fullmatch(raw):
+        return True
+
+    norm = raw.replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
+    norm = STRIP_PUNCT_RE.sub(" ", norm)
+    norm = re.sub(r"\s+", " ", norm).strip()
+    if not norm or len(norm) > 45 or len(norm.split()) > 6:
+        return False
+    return bool(SIMPLE_CASUAL_RE.fullmatch(norm))
+
+
+def _get_ordered_providers(is_fast: bool = False) -> list[dict]:
+    """مرتب‌سازی سرویس‌های چت بر اساس مسیر سریع یا تخصصی"""
+    raw_order = FAST_CHAT_PROVIDER_ORDER if is_fast else CHAT_PROVIDER_ORDER
+    order_tokens = [t.strip().lower() for t in raw_order.split(",") if t.strip()]
     if not order_tokens:
         return list(PROVIDERS)
 
@@ -110,6 +160,17 @@ def _get_ordered_providers() -> list[dict]:
         return len(order_tokens)
 
     return sorted(PROVIDERS, key=_rank)
+
+
+def _get_models_for_provider(provider: dict, is_fast: bool = False) -> list[str]:
+    """در مسیر تخصصی ترتیب اصلی حفظ می‌شود؛ در مسیر سریع مدل‌های سنگین به انتهای صف می‌روند"""
+    models = list(provider["models"])
+    if not is_fast:
+        return models
+    heavy_tags = ("argon", "astra", "pro", "opus", "sonnet", "r1", "o1", "o3")
+    fast_list = [m for m in models if not any(t in m.lower() for t in heavy_tags)]
+    slow_list = [m for m in models if any(t in m.lower() for t in heavy_tags)]
+    return fast_list + slow_list
 
 
 def _get_draft_http() -> httpx.AsyncClient:
@@ -348,11 +409,13 @@ async def download_tg_bytes(file_obj) -> bytes:
     return await _tg_retry(_dl, retries=3)
 
 
-def get_model_timeouts(model: str, has_image: bool) -> tuple[float, float]:
+def get_model_timeouts(model: str, has_image: bool, is_fast: bool = False) -> tuple[float, float]:
     """برگرداندن (تایم‌اوت شروع اولین کلمه، تایم‌اوت کل پاسخ)"""
+    if is_fast:
+        return (5.0, 12.0)
     low = model.lower()
     if any(k in low for k in ("pro", "argon", "astra", "claude")):
-        return (15.0, 35.0) if has_image else (10.0, 24.0)
+        return (15.0, 35.0) if has_image else (10.0, 26.0)
     return (12.0, 25.0) if has_image else (7.0, 18.0)
 
 
@@ -365,8 +428,9 @@ async def call_model(
     chat_id: int,
     draft_id: int | None = None,
     first_token_event: asyncio.Event | None = None,
+    is_fast: bool = False,
 ) -> tuple[str, float]:
-    first_tok_timeout, req_timeout = get_model_timeouts(model, has_image)
+    first_tok_timeout, req_timeout = get_model_timeouts(model, has_image, is_fast)
     ttft = 0.0
 
     async def _run_stream() -> str:
@@ -482,18 +546,21 @@ async def generate_ai_reply(
     status_message: Message | None,
     draft_id: int | None = None,
     first_token_event: asyncio.Event | None = None,
+    is_fast: bool = False,
 ) -> str:
     global last_errors, last_success_info
-    ordered = _get_ordered_providers()
+    has_image = image_data_url is not None
+    use_fast = is_fast and not has_image
+    ordered = _get_ordered_providers(is_fast=use_fast)
     if not ordered:
         return "⚠️ هیچ کلید API هوش مصنوعی در تنظیمات سرور تعریف نشده است."
 
     history = user_histories[user_id]
-    base_messages = [{"role": "system", "content": SYSTEM_PROMPT}] + list(history)
+    # در احوالپرسی سریع، حداکثر ۴ پیام آخر حافظه ارسال می‌شود تا سرعت به حداکثر برسد
+    hist_slice = list(history)[-4:] if use_fast else list(history)
+    base_messages = [{"role": "system", "content": SYSTEM_PROMPT}] + hist_slice
     current_errors: list[str] = []
-    has_image = image_data_url is not None
 
-    # دور اول: فقط مدل‌های سالم و خارج از استراحت | دور دوم (فقط اگر همه در استراحت بودند): تلاش مجدد
     for ignore_cooldown in (False, True):
         tried_any = False
         now = time.monotonic()
@@ -515,7 +582,7 @@ async def generate_ai_reply(
             )
             messages = base_messages + [user_message]
 
-            for model in provider["models"]:
+            for model in _get_models_for_provider(provider, is_fast=use_fast):
                 mkey = (provider["name"], model)
                 if mkey in disabled_models:
                     continue
@@ -534,6 +601,7 @@ async def generate_ai_reply(
                         chat_id=chat_id,
                         draft_id=draft_id,
                         first_token_event=first_token_event,
+                        is_fast=use_fast,
                     )
                     elapsed = time.monotonic() - start_time
                     model_cooldowns.pop(mkey, None)
@@ -542,7 +610,7 @@ async def generate_ai_reply(
                     history.append({"role": "user", "content": history_entry})
                     history.append({"role": "assistant", "content": reply})
 
-                    mode_tag = "Vision" if has_image else "Text"
+                    mode_tag = "Vision" if has_image else ("Fast" if use_fast else "Pro")
                     last_success_info = (
                         f"{provider['name']} ({model} - {mode_tag}) "
                         f"در {elapsed:.2f} ثانیه (شروع: {ttft:.2f}s)"
@@ -558,7 +626,6 @@ async def generate_ai_reply(
                     ):
                         model_cooldowns[mkey] = time.monotonic() + AUTH_COOLDOWN_SECONDS
                     else:
-                        # استراحت ۱۵ دقیقه‌ای برای مدل‌های تایم‌اوت یا شلوغ تا پیام‌های بعدی معطل نشوند
                         model_cooldowns[mkey] = time.monotonic() + MODEL_COOLDOWN_SECONDS
 
                     short_err = f"{provider['name']} [{model}]: {type(exc).__name__} - {err_s[:140]}"
@@ -619,7 +686,7 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     now = time.monotonic()
     lines = []
-    for p in _get_ordered_providers():
+    for p in _get_ordered_providers(is_fast=False):
         active = []
         cooling = []
         skipped = []
@@ -650,7 +717,9 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     errors_text = "\n".join(f"• {e}" for e in last_errors[-6:]) if last_errors else "خطایی ثبت نشده است."
 
     msg = (
-        f"<b>سرویس‌های چت و ویژن (به ترتیب اولویت):</b>\n{html.escape(provider_summary)}\n\n"
+        f"<b>سرویس‌های چت و ویژن:</b>\n{html.escape(provider_summary)}\n"
+        f"• اولویت تخصصی (Pro): <code>{html.escape(CHAT_PROVIDER_ORDER)}</code>\n"
+        f"• اولویت احوالپرسی (Fast): <code>{html.escape(FAST_CHAT_PROVIDER_ORDER)}</code>\n\n"
         f"<b>سرویس‌های چندرسانه‌ای:</b>\n"
         f"• Cloudflare Image/Edit: {cf_status}\n"
         f"• BlazeAPI Failover: {blaze_status}\n"
@@ -894,10 +963,23 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await _safe_delete(status_message)
             return
 
-        route_input = current_text or "لطفاً این تصویر را بررسی و تحلیل کن."
-        route = await route_intent(route_input, has_image=bool(img_bytes_list))
-        intent = route["intent"]
-        payload = route["payload"]
+        # تشخیص سریع احوالپرسی بدون صدا زدن مسیریاب
+        is_fast_chat = is_simple_casual_message(
+            current_text,
+            has_image=bool(img_bytes_list),
+            has_reply=bool(replied),
+            is_forwarded=is_forwarded,
+        )
+
+        if is_fast_chat:
+            intent = "chat"
+            payload = current_text
+            route = {"intent": "chat", "payload": current_text, "voice_gender": "female", "music_style": "", "lyrics": ""}
+        else:
+            route_input = current_text or "لطفاً این تصویر را بررسی و تحلیل کن."
+            route = await route_intent(route_input, has_image=bool(img_bytes_list))
+            intent = route["intent"]
+            payload = route["payload"]
 
         # --- مسیر A: تولید عکس ---
         if intent == "generate_image":
@@ -1042,7 +1124,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 active_music_users.discard(user_id)
             return
 
-        # --- مسیر E: چت متنی و تحلیل تصویر (با انیمیشن درخشان Thinking + تایپ زنده sendMessageDraft) ---
+        # --- مسیر E: چت متنی (سریع یا تخصصی) و تحلیل تصویر با sendMessageDraft ---
         if replied and replied_text and current_text:
             final_prompt = (
                 f"متن/کپشن پیامی که کاربر به آن ریپلای کرده:\n«{replied_text}»\n\n"
@@ -1109,6 +1191,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 status_message,
                 draft_id=draft_id,
                 first_token_event=first_token_event,
+                is_fast=is_fast_chat,
             )
         finally:
             first_token_event.set()
