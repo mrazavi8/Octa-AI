@@ -8,14 +8,14 @@ import time
 import httpx
 from gradio_client import Client
 
-from config import clean_env
-from services.media import enhance_prompt_to_english
+from config import BRAND_NAME, GROQ_ROUTER_MODEL, PROVIDERS, clean_env, groq_client
 
 logger = logging.getLogger(__name__)
 
 COOLDOWN_SECONDS = 3600
 ATTEMPT_TIMEOUT = 110
 AUDIO_EXTS = (".wav", ".mp3", ".flac", ".ogg", ".m4a")
+BOT_USERNAME = "@AIOctabot"
 
 
 class _SpaceUnavailableError(RuntimeError):
@@ -354,11 +354,42 @@ def _sync_generate_flash(prompt: str, lyrics: str, duration: int) -> tuple[bytes
     raise RuntimeError(f"ساخت موزیک ناموفق بود ({' | '.join(errors[-2:])[:160]})")
 
 
-async def _compress_to_mp3(raw_bytes: bytes, ext: str) -> tuple[bytes, str]:
-    """فشرده‌سازی خودکار فایل‌های حجیم WAV/FLAC به MP3 باکیفیت ۱۹۲kbps برای ارسال سریع به تلگرام"""
-    if ext == ".mp3" and len(raw_bytes) <= 6 * 1024 * 1024:
-        return raw_bytes, ".mp3"
+async def _build_music_prompt(user_prompt: str) -> str:
+    """ترجمه اختصاصی درخواست کاربر به تگ‌های دقیق موسیقی (بدون پرامپت عکاسی)"""
+    sys_msg = (
+        "You are an expert music producer. Convert the user's request into a concise, rich English music prompt "
+        "specifying ONLY genre, mood, instruments, tempo (BPM), and audio production style (e.g. 'high-energy electronic dance, "
+        "punchy synth bass, driving drums, 128 BPM, crisp studio mastering'). NEVER mention photography, images, or visuals. "
+        "Return ONLY the English music prompt."
+    )
+    translators = [(p["client"], p["models"][0]) for p in PROVIDERS if p["models"]]
+    if groq_client:
+        translators.append((groq_client, GROQ_ROUTER_MODEL))
 
+    for client, model in translators:
+        try:
+            resp = await asyncio.wait_for(
+                client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": sys_msg},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    temperature=0.4,
+                ),
+                timeout=15.0,
+            )
+            out = (resp.choices[0].message.content or "").strip().strip('"')
+            if out:
+                logger.info("Music prompt built: %s", out[:120])
+                return out
+        except Exception as exc:
+            logger.warning("Music prompt build failed: %s", exc)
+    return user_prompt
+
+
+async def _compress_to_mp3(raw_bytes: bytes, ext: str) -> tuple[bytes, str]:
+    """فشرده‌سازی به MP3 باکیفیت ۱۹۲kbps + ثبت تگ‌های ID3v2.3 (اسم آهنگ و @AIOctabot)"""
     in_path, out_path = "", ""
     try:
         with tempfile.NamedTemporaryFile(suffix=ext or ".wav", dir="/tmp", delete=False) as f:
@@ -369,6 +400,9 @@ async def _compress_to_mp3(raw_bytes: bytes, ext: str) -> tuple[bytes, str]:
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-y", "-i", in_path,
             "-vn", "-c:a", "libmp3lame", "-b:a", "192k", "-ar", "44100",
+            "-id3v2_version", "3",
+            "-metadata", f"title=ساخته شده توسط {BRAND_NAME}",
+            "-metadata", f"artist={BOT_USERNAME}",
             out_path,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
@@ -395,9 +429,7 @@ async def _compress_to_mp3(raw_bytes: bytes, ext: str) -> tuple[bytes, str]:
 
 
 async def generate_music(user_prompt: str, style_tags: str = "", lyrics: str = "") -> tuple[bytes, str, str, str]:
-    desc = style_tags.strip() or await enhance_prompt_to_english(
-        f"Write a rich English music description (genre, mood, instruments, tempo BPM, studio quality) for: {user_prompt}"
-    )
+    desc = style_tags.strip() or await _build_music_prompt(user_prompt)
     clean_lyrics = "" if lyrics.strip().lower() in ("", "[instrumental]", "instrumental") else lyrics.strip()
     audio_bytes, ext, info = await asyncio.wait_for(
         asyncio.to_thread(_sync_generate_flash, desc, clean_lyrics, MUSIC_DURATION),
