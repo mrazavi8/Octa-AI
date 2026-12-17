@@ -1059,7 +1059,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             _fire_and_forget(context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO))
             await _ensure_status("🔎 در حال جستجو و دانلود عکس‌های باکیفیت...")
 
-            photos, engine = await search_and_download_images(queries)
+            photos, engine = await search_and_download_images(queries, user_id=user_id)
             if not photos:
                 await _ensure_status(
                     "نتونستم عکس باکیفیتی برای این مورد دانلود کنم؛ لطفاً اسم دقیق محصول یا موضوع رو واضح‌تر بنویس تا دوباره بگردم."
