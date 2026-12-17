@@ -61,12 +61,11 @@ def get_storage_status() -> str:
 
 
 async def register_user(user_id: int) -> None:
-    """ثبت دائمی آیدی کاربر برای ارسال همگانی"""
-    if not user_id:
+    """ثبت دائمی آیدی کاربر برای ارسال همگانی (فقط یک‌بار در هر نشست بدون تأخیر تکراری)"""
+    if not user_id or user_id in _mem_users:
         return
     _mem_users.add(user_id)
     await _redis_cmd("SADD", USERS_KEY, str(user_id))
-
 
 async def remove_user(user_id: int) -> None:
     """حذف کاربری که ربات را بلاک کرده از لیست ارسال همگانی"""
