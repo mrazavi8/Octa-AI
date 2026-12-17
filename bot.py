@@ -108,6 +108,13 @@ def refund_quota(user_id: int, feature: str) -> None:
         daily_usage[key] -= 1
 
 
+async def _safe_delete(msg: Message) -> None:
+    try:
+        await msg.delete()
+    except TelegramError:
+        pass
+
+
 def markdown_to_telegram_html(text: str) -> str:
     """تبدیل ایمن Markdown به HTML استاندارد تلگرام"""
     code_blocks: list[str] = []
@@ -478,7 +485,10 @@ async def tts_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         ogg_bytes, engine = await generate_persian_voice(text, gender="female")
         last_success_info = f"TTS Button ({engine})"
         await query.message.reply_voice(
-            voice=io.BytesIO(ogg_bytes), reply_to_message_id=query.message.message_id
+            voice=io.BytesIO(ogg_bytes),
+            reply_to_message_id=query.message.message_id,
+            write_timeout=60,
+            read_timeout=60,
         )
     except Exception as exc:
         logger.error("خطا در دکمه ویس: %s", exc)
@@ -539,7 +549,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             current_text = f"{current_text}\n{transcribed}".strip() if current_text else transcribed
 
         if not current_text and not img_bytes_list:
-            await status_message.delete()
+            await _safe_delete(status_message)
             return
 
         route_input = current_text or "لطفاً این تصویر را بررسی و تحلیل کن."
@@ -568,8 +578,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     photo=io.BytesIO(img_out),
                     caption=f"✨ تصویر آماده شد! ({BRAND_NAME})",
                     reply_to_message_id=msg.message_id,
+                    write_timeout=90,
+                    read_timeout=60,
                 )
-                await status_message.delete()
+                await _safe_delete(status_message)
             except Exception:
                 refund_quota(user_id, "image")
                 raise
@@ -596,8 +608,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     photo=io.BytesIO(img_out),
                     caption=f"✨ ویرایش انجام شد! ({BRAND_NAME})",
                     reply_to_message_id=msg.message_id,
+                    write_timeout=90,
+                    read_timeout=60,
                 )
-                await status_message.delete()
+                await _safe_delete(status_message)
             except Exception:
                 refund_quota(user_id, "image")
                 raise
@@ -620,9 +634,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
             last_success_info = f"TTS ({engine})"
             await msg.reply_voice(
-                voice=io.BytesIO(ogg_bytes), reply_to_message_id=msg.message_id
+                voice=io.BytesIO(ogg_bytes),
+                reply_to_message_id=msg.message_id,
+                write_timeout=60,
+                read_timeout=60,
             )
-            await status_message.delete()
+            await _safe_delete(status_message)
             return
 
         # --- مسیر D: تولید موزیک (ACE-Music-V1-Flash با چرخش چند اکانت HF) ---
@@ -661,8 +678,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     title=f"موزیک اختصاصی {BRAND_NAME}",
                     caption=f"🎵 سبک: {tags[:140]}{quota_note}",
                     reply_to_message_id=msg.message_id,
+                    write_timeout=120,
+                    read_timeout=60,
                 )
-                await status_message.delete()
+                await _safe_delete(status_message)
             except Exception:
                 refund_quota(user_id, "music")
                 raise
@@ -718,6 +737,10 @@ def main() -> None:
         ApplicationBuilder()
         .token(TELEGRAM_BOT_TOKEN)
         .concurrent_updates(True)
+        .connect_timeout(30.0)
+        .read_timeout(60.0)
+        .write_timeout(120.0)
+        .pool_timeout(30.0)
         .build()
     )
     app.add_handler(CommandHandler("start", start_command))
