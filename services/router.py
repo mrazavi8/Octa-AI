@@ -41,19 +41,29 @@ _VAGUE_FILLER_RE = re.compile(
     re.IGNORECASE,
 )
 
+_CAPTION_SEO_STRIP_RE = re.compile(
+    r"\b(?:عکس\s*جدید|عکس\s*واقعی|عکس\s*پرتره|عکس\s*چهره|پرتره\s*چهره|پرتره|چهره|عکس|تصویر|تصاویر|"
+    r"باکیفیت|جدید|واقعی|مراسم|نوحه|پوستر|perfume\s*bottle|bottle|photo|image|picture|portrait|hd|high\s*quality)\b",
+    re.IGNORECASE,
+)
+
 ROUTER_PROMPT = """
 تو مسیریاب دقیق (Intent Router) ربات تلگرام هستی. فقط یک JSON معتبر برگردان.
 
 قوانین حیاتی برای تشخیص نیت (intent):
 1. "search_image" (جستجو و دانلود عکس واقعی از گوگل):
-   - هر زمان کاربر می‌خواهد عکس واقعی یک محصول موجود (عطر، گوشی، ماشین، کفش، لباس)، برند، مکان، شخص واقعی یا مدل‌های مشابه مورد بحث در چت را ببیند یا برایش بفرستی (مثل: «عکسشو بفرست»، «عکسای واقعیشو بفرس»، «عکسای دیگه بفرست»، «عکسشون و بفرس»، «عکس مدلای مشابهش رو بفرست»).
-   - در آرایه "search_queries" بین ۱ تا ۴ عبارت جستجوی دقیق و تمیز برای گوگل بنویس:
-     * برای برندها و محصولات بین‌المللی حتماً نام دقیق انگلیسی + نوع محصول بنویس (مثلاً ["Versace Bright Crystal perfume bottle"]).
-     * برای اشخاص واقعی (مداح، خواننده، بازیگر، ورزشکار و...) از عبارت‌هایی استفاده کن که عکس واقعی چهره بیاورند نه پوستر و کاور متنی (مثلاً به جای «حسین ستوده مداح» بنویس «عکس چهره حسین ستوده» یا «حسین ستوده عکس پرتره»).
-     * بسیار مهم برای درخواست‌های پیرو (مثل «عکسای واقعیشو بفرس»، «بدون نوشته»، «عکسای دیگه بفرست»): حتماً در recent_chat ببین قبلاً چه کوئری جستجو شده و هرگز دقیقاً همان عبارت قبلی را تکرار نکن! کوئری را متناسب با قید جدید کاربر اصلاح و دقیق‌تر کن (مثلاً اگر قبلاً «حسین ستوده مداح» بوده و کاربر گفت «عکسای واقعیشو بفرس»، بنویس ["عکس واقعی حسین ستوده پرتره چهره"] یا ["حسین ستوده عکس جدید مراسم"]).
-   - اگر کاربر گفت «عکس مدلای مشابهش رو بفرست» و هنوز لیست مدل‌های مشابه در recent_chat نبود، خودت ۳ مدل واقعی و معروفِ مشابه همان محصول را در search_queries بنویس.
+   - هر زمان کاربر می‌خواهد عکس واقعی یک محصول موجود (عطر، گوشی، ماشین، کفش، لباس)، برند، مکان، شخص واقعی یا مدل‌های مشابه مورد بحث در چت را ببیند یا برایش بفرستی (مثل: «عکسشو بفرست»، «عکسای بیشتر بده»، «عکسای واقعیشو بفرس»، «عکسشون و بفرس»، «عکس مدلای مشابهش رو بفرست»).
+   - قانون طلایی تعداد کوئری در "search_queries":
+     * اگر موضوع فقط **یک شخص، یک محصول یا یک چیز واحد** است (حتی اگر کاربر بگوید «عکسای بیشتر بده» یا «چند تا عکس بفرست»)، حتماً در "search_queries" **فقط ۱ عبارت جستجو** بگذار! (موتور جستجو خودش به‌طور خودکار ۳ عکس متفاوت و صفحات بعدی را دانلود می‌کند؛ هرگز برای یک موضوع واحد چند کوئری تکراری نساز).
+     * فقط زمانی ۲ تا ۴ عبارت در "search_queries" بگذار که کاربر عکسِ **چند مدل یا چند مورد کاملاً مجزا** را خواسته باشد (مثل «عکس مدلای مشابهش رو بفرست» یا «عکس این ۳ تا عطر رو بفرست»).
+   - تنظیمات کلیدواژه در "search_queries":
+     * برای برندها و محصولات بین‌المللی نام دقیق انگلیسی + نوع محصول بنویس (مثلاً ["Versace Bright Crystal perfume bottle"]).
+     * برای اشخاص واقعی از عبارت مناسب عکس چهره استفاده کن تا پوستر متنی نیاید (مثلاً ["وحید شکری عکس پرتره"]).
+   - فیلد "display_titles" (عنوان کوتاه و شیک برای نمایش در کپشن به کاربر):
+     * هم‌تعداد با "search_queries" باشد.
+     * بسیار مهم: در "display_titles" فقط **نام خالص، کوتاه و شیک شخص یا محصول** را بنویس (مثلاً ["وحید شکری"] یا ["Versace Bright Crystal"]). هرگز کلمات جستجویی مثل «عکس جدید»، «پرتره چهره»، «عکس واقعی»، «نوحه»، «هیئت» یا «perfume bottle» را در display_titles نیاور!
    - هرگز ضمیر مبهم مثل «عکسش» در search_queries نگذار؛ اگر حتی با خواندن recent_chat هم سوژه مشخص نبود، "chat" برگردان.
-2. "generate_image" (خلق و طراحی تصویر جدید با هوش مصنوعی):
+2. "generate_image":
    - فقط زمانی انتخاب کن که کاربر به‌صراحت می‌خواهد تصویر جدید، پوستر، لوگو، نقاشی یا طرح تخیلی با هوش مصنوعی بسازی یا طراحی کنی (has_image=false و با افعالی مثل بساز/بکش/طراحی کن).
 3. "edit_image":
    - فقط وقتی has_image=true است و کاربر تغییر/ویرایش روی همان عکس پیوست‌شده می‌خواهد. اگر فقط سؤالی درباره عکس می‌پرسد باید "chat" باشد.
@@ -65,7 +75,7 @@ ROUTER_PROMPT = """
    - گفت‌وگو، تحلیل عکس، نوشتن پرامپت، سؤال عمومی یا تخصصی و موارد مبهم.
 
 قالب دقیق JSON:
-{"intent":"chat|search_image|generate_image|edit_image|tts|music","payload":"توضیح کامل و تمیزشده","search_queries":["عبارت جستجوی دقیق ۱"],"voice_gender":"female|male","music_style":"تگ انگلیسی سبک موزیک","lyrics":"متن ترانه یا [instrumental]"}
+{"intent":"chat|search_image|generate_image|edit_image|tts|music","payload":"توضیح کامل و تمیزشده","search_queries":["عبارت جستجو"],"display_titles":["نام کوتاه و تمیز برای کپشن"],"voice_gender":"female|male","music_style":"تگ انگلیسی سبک موزیک","lyrics":"متن ترانه یا [instrumental]"}
 """
 
 
@@ -94,6 +104,16 @@ def _is_vague_image_payload(payload: str) -> bool:
     return len(cleaned) < 2
 
 
+def _clean_display_title(raw_title: str, fallback: str) -> str:
+    """پاک‌سازی کلمات اضافی سئو و جستجو از عنوان کپشن برای نمایش حرفه‌ای"""
+    candidate = (raw_title or fallback or "").strip()
+    cleaned = _CAPTION_SEO_STRIP_RE.sub(" ", candidate)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -،,؛:|")
+    if len(cleaned) >= 2:
+        return cleaned[:60]
+    return candidate[:60]
+
+
 async def route_intent(
     text: str,
     has_image: bool = False,
@@ -103,6 +123,7 @@ async def route_intent(
         "intent": "chat",
         "payload": text.strip(),
         "search_queries": [],
+        "display_titles": [],
         "voice_gender": "female",
         "music_style": "",
         "lyrics": "",
@@ -191,16 +212,37 @@ def _validate_route(data: dict, has_image: bool, original_text: str) -> dict:
     raw_queries = data.get("search_queries") or []
     if isinstance(raw_queries, str):
         raw_queries = [raw_queries]
-    clean_queries = [
-        str(q).strip()
-        for q in raw_queries
-        if isinstance(q, str) and str(q).strip() and not _is_vague_image_payload(str(q).strip())
-    ][:4]
+
+    raw_titles = data.get("display_titles") or []
+    if isinstance(raw_titles, str):
+        raw_titles = [raw_titles]
+
+    clean_queries: list[str] = []
+    clean_titles: list[str] = []
+    seen_title_keys: set[str] = set()
+
+    for idx, q in enumerate(raw_queries):
+        qs = str(q).strip() if isinstance(q, str) else ""
+        if not qs or _is_vague_image_payload(qs):
+            continue
+        raw_t = str(raw_titles[idx]).strip() if idx < len(raw_titles) and isinstance(raw_titles[idx], str) else ""
+        nice_t = _clean_display_title(raw_t, qs)
+        t_key = nice_t.lower().replace("ي", "ی").replace("ك", "ک").strip()
+        # اگر مسیریاب چند کوئری برای یک عنوان یکسان ساخته بود، فقط اولی را نگه دار تا ۳ عکس متفاوت از همان گرفته شود
+        if t_key and t_key in seen_title_keys:
+            continue
+        if t_key:
+            seen_title_keys.add(t_key)
+        clean_queries.append(qs)
+        clean_titles.append(nice_t)
+        if len(clean_queries) >= 4:
+            break
 
     if intent == "search_image":
         if not clean_queries:
             if not _is_vague_image_payload(payload):
                 clean_queries = [payload]
+                clean_titles = [_clean_display_title(payload, payload)]
             else:
                 intent = "chat"
                 payload = original_text.strip()
@@ -213,6 +255,7 @@ def _validate_route(data: dict, has_image: bool, original_text: str) -> dict:
         "intent": intent,
         "payload": payload,
         "search_queries": clean_queries,
+        "display_titles": clean_titles,
         "voice_gender": "male" if data.get("voice_gender") == "male" else "female",
         "music_style": (data.get("music_style") or "").strip(),
         "lyrics": (data.get("lyrics") or "").strip(),
