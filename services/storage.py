@@ -10,7 +10,6 @@ logger = logging.getLogger(__name__)
 
 UPSTASH_URL = clean_env("UPSTASH_REDIS_REST_URL").rstrip("/")
 UPSTASH_TOKEN = clean_env("UPSTASH_REDIS_REST_TOKEN")
-ANNOUNCEMENT_ID = clean_env("ANNOUNCEMENT_ID", "music_v1")
 
 TEHRAN_TZ = datetime.timezone(datetime.timedelta(hours=3, minutes=30))
 USERS_KEY = "octa:users"
@@ -18,7 +17,6 @@ USERS_KEY = "octa:users"
 # پشتیبان موقت در RAM در صورت تنظیم‌نشدن یا اختلال لحظه‌ای Redis
 _mem_users: set[int] = set()
 _mem_daily_usage: dict[tuple[int, str, str], int] = defaultdict(int)
-_mem_announced: set[tuple[str, int]] = set()
 _redis_last_ok: bool | None = None
 
 
@@ -95,29 +93,6 @@ async def get_users_count() -> int:
     if isinstance(res, int):
         return max(res, len(_mem_users))
     return len(_mem_users)
-
-
-async def mark_announcement_seen(user_id: int) -> None:
-    """ثبت این‌که کاربر اعلان فعلی را دیده است (مثلاً هنگام اجرای /start)"""
-    if not ANNOUNCEMENT_ID or not user_id:
-        return
-    _mem_announced.add((ANNOUNCEMENT_ID, user_id))
-    await _redis_cmd("SADD", f"octa:ann:{ANNOUNCEMENT_ID}", str(user_id))
-
-
-async def claim_announcement(user_id: int) -> bool:
-    """اگر کاربر هنوز اعلان نسخه فعلی را ندیده باشد، ثبت می‌کند و True برمی‌گرداند"""
-    if not ANNOUNCEMENT_ID or not user_id:
-        return False
-    mem_key = (ANNOUNCEMENT_ID, user_id)
-    if mem_key in _mem_announced:
-        return False
-
-    res = await _redis_cmd("SADD", f"octa:ann:{ANNOUNCEMENT_ID}", str(user_id))
-    _mem_announced.add(mem_key)
-    if res is not None:
-        return int(res) == 1
-    return True
 
 
 async def check_and_increment_quota(user_id: int, feature: str, limit: int) -> tuple[bool, int]:
