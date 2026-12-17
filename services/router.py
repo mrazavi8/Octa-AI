@@ -22,6 +22,12 @@ EDIT_RE = re.compile(
 MUSIC_RE = re.compile(r"(موزیک|آهنگ|موسیقی|ملودی|بیت\s*بساز|music|song)", re.IGNORECASE)
 TTS_RE = re.compile(r"(ویسش\s*کن|برام\s*بخون|به\s*ویس|تبدیل\s*به\s*ویس|با\s*صدا\s*بگو|پیام\s*صوتی\s*بساز)", re.IGNORECASE)
 
+# فیلتر سریع: اگر پیام متنی هیچ‌یک از این کلمات را نداشت، بدون صدا زدن LLM مستقیم چت است
+MEDIA_HINT_RE = re.compile(
+    r"(عکس|تصویر|پوستر|لوگو|نقاشی|طرح|کاور|بنر|والپیپر|آواتار|موکاپ|موزیک|آهنگ|موسیقی|ملودی|ویس|صدا|برام\s*بخون|ادیت|ویرایش|image|photo|picture|poster|logo|music|song|voice|audio|draw|generate)",
+    re.IGNORECASE,
+)
+
 ROUTER_PROMPT = """
 تو مسیریاب دقیق (Intent Router) ربات تلگرام هستی. فقط یک JSON معتبر برگردان:
 - "generate_image": کاربر می‌خواهد عکس/تصویر/پوستر/لوگو بسازی (has_image=false).
@@ -53,7 +59,7 @@ async def route_intent(text: str, has_image: bool = False) -> dict:
     if not clean:
         return base
 
-    # ۱. تشخیص قطعی و فوری فارسی (بدون خطا روی جملات بلند و ویس‌ها)
+    # ۱. تشخیص فوری و قطعی با Regex (زمان اجرا: کمتر از ۱ میلی‌ثانیه)
     if TTS_RE.search(clean):
         base["intent"] = "tts"
         if any(w in clean for w in ("آقا", "مرد", "پسر")):
@@ -72,13 +78,21 @@ async def route_intent(text: str, has_image: bool = False) -> dict:
         base["intent"] = "music"
         return base
 
-    # ۲. مسیریابی هوشمند با LLM (اولویت Tooken / Gemini / Groq)
-    user_payload = json.dumps({"has_image": has_image, "user_message": clean}, ensure_ascii=False)
-    routers = [(p["client"], p["models"][0], p["name"]) for p in PROVIDERS if p["models"]]
-    if groq_client and not any(r[2] == "Groq" for r in routers):
-        routers.append((groq_client, GROQ_ROUTER_MODEL, "Groq"))
+    # ۲. مسیر فوق‌سریع برای چت معمولی (حذف کامل تماس اضافی به LLM)
+    if not has_image and not MEDIA_HINT_RE.search(clean):
+        return base
 
-    for client, model, name in routers:
+    # ۳. در موارد مبهم، اولویت اول با مدل فوق‌سریع Groq (~0.3 ثانیه)
+    user_payload = json.dumps({"has_image": has_image, "user_message": clean}, ensure_ascii=False)
+    routers = []
+    if groq_client:
+        routers.append((groq_client, "llama-3.1-8b-instant", "Groq-Fast", 4.0))
+        routers.append((groq_client, GROQ_ROUTER_MODEL, "Groq", 6.0))
+    for p in PROVIDERS:
+        if p["models"] and p["name"] != "Groq":
+            routers.append((p["client"], p["models"][0], p["name"], 8.0))
+
+    for client, model, name, t_out in routers:
         try:
             resp = await asyncio.wait_for(
                 client.chat.completions.create(
@@ -89,7 +103,7 @@ async def route_intent(text: str, has_image: bool = False) -> dict:
                     ],
                     temperature=0.0,
                 ),
-                timeout=12.0,
+                timeout=t_out,
             )
             parsed = _extract_json(resp.choices[0].message.content or "{}")
             return _validate_route(parsed, has_image, clean)
