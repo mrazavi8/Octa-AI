@@ -7,6 +7,7 @@ import re
 import time
 from collections import defaultdict, deque
 
+import httpx
 from openai import (
     APIConnectionError,
     APITimeoutError,
@@ -77,6 +78,7 @@ NON_RETRY_STREAM_ERRORS = (
 )
 
 BOT_USERNAME = "@AIOctabot"
+DRAFT_STREAM_INTERVAL = 0.25  # سرعت بالای تایپ زنده در حالت sendMessageDraft
 
 user_histories: dict[int, deque] = defaultdict(lambda: deque(maxlen=MAX_HISTORY))
 disabled_models: set[tuple[str, str]] = set()
@@ -86,6 +88,49 @@ last_success_info: str = "هنوز پاسخ موفقی ثبت نشده است."
 active_music_users: set[int] = set()
 tts_reply_cache: dict[tuple[int, int], str] = {}
 _broadcast_running: bool = False
+_draft_http: httpx.AsyncClient | None = None
+
+
+def _get_draft_http() -> httpx.AsyncClient:
+    """کلاینت پایدار Keep-Alive برای ارسال فوق‌سریع sendMessageDraft"""
+    global _draft_http
+    if _draft_http is None or _draft_http.is_closed:
+        _draft_http = httpx.AsyncClient(
+            timeout=httpx.Timeout(10.0, connect=5.0),
+            limits=httpx.Limits(max_keepalive_connections=20, max_connections=40),
+        )
+    return _draft_http
+
+
+async def send_message_draft(chat_id: int, draft_id: int, text: str) -> bool:
+    """فراخوانی مستقیم متد بومی sendMessageDraft تلگرام (انیمیشن درخشان Thinking و تایپ زنده)"""
+    if not TELEGRAM_BOT_TOKEN or not text:
+        return False
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessageDraft"
+    payload = {
+        "chat_id": chat_id,
+        "draft_id": draft_id,
+        "text": text[:4096],
+    }
+    try:
+        resp = await _get_draft_http().post(url, json=payload)
+        if resp.status_code == 200:
+            data = resp.json()
+            if data.get("ok"):
+                return True
+            logger.warning("sendMessageDraft rejected: %s", data.get("description"))
+            return False
+        logger.warning("sendMessageDraft HTTP %d: %s", resp.status_code, resp.text[:120])
+        return False
+    except Exception as exc:
+        logger.warning("sendMessageDraft error: %s", exc)
+        return False
+
+
+def _fire_and_forget(coro) -> None:
+    """اجرای تسک‌های غیرضروری در پس‌زمینه بدون ایجاد تأخیر در پاسخ"""
+    task = asyncio.create_task(coro)
+    task.add_done_callback(lambda t: t.exception() if not t.cancelled() and t.exception() else None)
 
 
 async def _tg_retry(coro_factory, retries: int = 3):
@@ -107,14 +152,18 @@ async def _tg_retry(coro_factory, retries: int = 3):
     raise last_exc
 
 
-async def _safe_status(msg: Message, text: str) -> None:
+async def _safe_status(msg: Message | None, text: str) -> None:
+    if not msg:
+        return
     try:
         await msg.edit_text(text)
     except TelegramError:
         pass
 
 
-async def _safe_delete(msg: Message) -> None:
+async def _safe_delete(msg: Message | None) -> None:
+    if not msg:
+        return
     try:
         await msg.delete()
     except TelegramError:
@@ -173,7 +222,7 @@ def split_text_smart(text: str, max_len: int = 3600) -> list[str]:
 
 
 async def safe_edit_or_send(
-    message: Message,
+    message: Message | None,
     raw_text: str,
     update: Update,
     add_tts_button: bool = False,
@@ -194,7 +243,7 @@ async def safe_edit_or_send(
             else None
         )
 
-        if idx == 0:
+        if idx == 0 and message is not None:
             try:
                 sent_msg = await _tg_retry(
                     lambda f=formatted, m=markup: message.edit_text(
@@ -281,22 +330,25 @@ async def download_tg_bytes(file_obj) -> bytes:
 def get_model_timeout(model: str, has_image: bool) -> float:
     low = model.lower()
     if any(k in low for k in ("pro", "argon", "astra", "claude")):
-        return 45.0 if has_image else 35.0
-    return 25.0 if has_image else 18.0
+        return 35.0 if has_image else 22.0
+    return 22.0 if has_image else 14.0
 
 
 async def call_model(
     client: AsyncOpenAI,
     model: str,
     messages: list[dict],
-    status_message: Message,
+    status_message: Message | None,
     has_image: bool,
+    chat_id: int,
+    draft_id: int | None = None,
+    first_token_event: asyncio.Event | None = None,
 ) -> str:
     req_timeout = get_model_timeout(model, has_image)
 
     async def _run_stream() -> str:
         collected = ""
-        last_edit = time.monotonic()
+        last_edit = 0.0
         stream = await client.chat.completions.create(
             model=model,
             messages=messages,
@@ -311,18 +363,28 @@ async def call_model(
             delta = getattr(delta_obj, "content", None) if delta_obj else None
             if not delta:
                 continue
+
+            if first_token_event and not first_token_event.is_set():
+                first_token_event.set()
+
             collected += delta
             now = time.monotonic()
-            if (
-                len(collected) >= 12
-                and now - last_edit >= STREAM_EDIT_INTERVAL
-                and len(collected) < 3900
-            ):
-                try:
-                    await status_message.edit_text(collected.replace("**", "") + " ▌")
+
+            if draft_id is not None:
+                if (now - last_edit >= DRAFT_STREAM_INTERVAL or last_edit == 0.0) and len(collected) < 3950:
+                    await send_message_draft(chat_id, draft_id, collected.replace("**", ""))
                     last_edit = now
-                except TelegramError:
-                    pass
+            elif status_message is not None:
+                if (
+                    len(collected) >= 12
+                    and now - last_edit >= STREAM_EDIT_INTERVAL
+                    and len(collected) < 3900
+                ):
+                    try:
+                        await status_message.edit_text(collected.replace("**", "") + " ▌")
+                        last_edit = now
+                    except TelegramError:
+                        pass
         return collected
 
     try:
@@ -352,15 +414,20 @@ async def call_model(
         else ""
     )
     if content and content.strip():
+        if first_token_event:
+            first_token_event.set()
         return content
     raise RuntimeError("پاسخ خالی از سرور دریافت شد.")
 
 
 async def generate_ai_reply(
     user_id: int,
+    chat_id: int,
     prompt_text: str,
     image_data_url: str | None,
-    status_message: Message,
+    status_message: Message | None,
+    draft_id: int | None = None,
+    first_token_event: asyncio.Event | None = None,
 ) -> str:
     global last_errors, last_success_info
     if not PROVIDERS:
@@ -394,7 +461,14 @@ async def generate_ai_reply(
             start_time = time.monotonic()
             try:
                 reply = await call_model(
-                    provider["client"], model, messages, status_message, has_image
+                    provider["client"],
+                    model,
+                    messages,
+                    status_message,
+                    has_image,
+                    chat_id=chat_id,
+                    draft_id=draft_id,
+                    first_token_event=first_token_event,
                 )
                 elapsed = time.monotonic() - start_time
                 history_entry = f"[تصویر پیوست‌شده]\n{prompt_text}" if has_image else prompt_text
@@ -419,7 +493,7 @@ async def generate_ai_reply(
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
     user_histories[user_id].clear()
-    await register_user(user_id)
+    _fire_and_forget(register_user(user_id))
 
     welcome_text = (
         f"سلام! 👋\n"
@@ -444,7 +518,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
     user_histories[user_id].clear()
-    await register_user(user_id)
+    _fire_and_forget(register_user(user_id))
     await _tg_retry(
         lambda: update.message.reply_text(
             "حافظه گفت‌وگو پاک شد. بفرما، از کجا شروع کنیم؟",
@@ -572,10 +646,7 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                             message_id=replied.message_id,
                         )
                     else:
-                        await context.bot.send_message(
-                            chat_id=uid,
-                            text=direct_text,
-                        )
+                        await context.bot.send_message(chat_id=uid, text=direct_text)
                     sent += 1
                     break
                 except RetryAfter as exc:
@@ -599,7 +670,7 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                     logger.warning("Broadcast error for %s: %s", uid, exc)
                     break
 
-            await asyncio.sleep(0.05)  # رعایت سقف امن ۲۰ پیام در ثانیه تلگرام
+            await asyncio.sleep(0.05)
 
             if idx % 25 == 0 or idx == len(users):
                 await _safe_status(
@@ -629,7 +700,7 @@ async def tts_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         pass
 
     if update.effective_user:
-        await register_user(update.effective_user.id)
+        _fire_and_forget(register_user(update.effective_user.id))
 
     key = (query.message.chat_id, query.message.message_id)
     text = tts_reply_cache.get(key) or (query.message.text or "")
@@ -637,12 +708,9 @@ async def tts_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     try:
-        try:
-            await context.bot.send_chat_action(
-                chat_id=query.message.chat_id, action=ChatAction.RECORD_VOICE
-            )
-        except Exception:
-            pass
+        _fire_and_forget(
+            context.bot.send_chat_action(chat_id=query.message.chat_id, action=ChatAction.RECORD_VOICE)
+        )
         ogg_bytes, engine = await generate_persian_voice(text, gender="female")
         last_success_info = f"TTS Button ({engine})"
         await _tg_retry(
@@ -673,8 +741,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     user_id = update.effective_user.id
     chat_id = update.effective_chat.id
+    is_private = update.effective_chat.type == "private"
 
-    await register_user(user_id)
+    # اجرای بدون تأخیر در پس‌زمینه
+    _fire_and_forget(register_user(user_id))
+    _fire_and_forget(context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING))
 
     img_bytes_list: list[bytes] = []
     img_mime = "image/jpeg"
@@ -704,18 +775,22 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     current_text = (msg.text or msg.caption or "").strip()
     is_forwarded = getattr(msg, "forward_origin", None) is not None
 
-    status_message = await _tg_retry(
-        lambda: msg.reply_text("⏳", reply_to_message_id=msg.message_id),
-        retries=3,
-    )
+    status_message: Message | None = None
+
+    async def _ensure_status(text: str) -> Message:
+        nonlocal status_message
+        if status_message is None:
+            status_message = await _tg_retry(
+                lambda: msg.reply_text(text, reply_to_message_id=msg.message_id),
+                retries=3,
+            )
+        else:
+            await _safe_status(status_message, text)
+        return status_message
 
     try:
         if audio_obj:
-            try:
-                await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
-            except Exception:
-                pass
-            await _safe_status(status_message, "🎧 در حال گوش دادن به ویس...")
+            await _ensure_status("🎧 در حال گوش دادن به ویس...")
             raw_audio = await download_tg_bytes(audio_obj)
             transcribed = await transcribe_voice(raw_audio, audio_fname, audio_mime)
             current_text = f"{current_text}\n{transcribed}".strip() if current_text else transcribed
@@ -733,18 +808,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if intent == "generate_image":
             ok, left = await check_and_increment_quota(user_id, "image", DAILY_IMAGE_LIMIT)
             if not ok:
-                await _safe_status(
-                    status_message,
+                await _ensure_status(
                     f"⚠️ سهمیه روزانه تولید عکس شما ({DAILY_IMAGE_LIMIT} عدد) تمام شده است.\n"
-                    "فردا بعد از ساعت ۰۰:۰۰ به وقت تهران سهمیه شما شارژ می‌شود.",
+                    "فردا بعد از ساعت ۰۰:۰۰ به وقت تهران سهمیه شما شارژ می‌شود."
                 )
                 return
             try:
-                try:
-                    await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
-                except Exception:
-                    pass
-                await _safe_status(status_message, "🎨 در حال طراحی تصویر شما...")
+                _fire_and_forget(context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO))
+                await _ensure_status("🎨 در حال طراحی تصویر شما...")
                 img_out, _, engine = await generate_image(payload)
                 last_success_info = f"Image Gen ({engine})"
                 await _tg_retry(
@@ -767,18 +838,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if intent == "edit_image" and img_bytes_list:
             ok, left = await check_and_increment_quota(user_id, "image", DAILY_IMAGE_LIMIT)
             if not ok:
-                await _safe_status(
-                    status_message,
+                await _ensure_status(
                     f"⚠️ سهمیه روزانه پردازش تصویر شما ({DAILY_IMAGE_LIMIT} عدد) تمام شده است.\n"
-                    "فردا بعد از ساعت ۰۰:۰۰ به وقت تهران سهمیه شما شارژ می‌شود.",
+                    "فردا بعد از ساعت ۰۰:۰۰ به وقت تهران سهمیه شما شارژ می‌شود."
                 )
                 return
             try:
-                try:
-                    await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
-                except Exception:
-                    pass
-                await _safe_status(status_message, "🪄 در حال ویرایش تصویر...")
+                _fire_and_forget(context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO))
+                await _ensure_status("🪄 در حال ویرایش تصویر...")
                 img_out, _, engine = await edit_image(payload, img_bytes_list)
                 last_success_info = f"Image Edit ({engine})"
                 await _tg_retry(
@@ -799,11 +866,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
         # --- مسیر C: تولید ویس فارسی ---
         if intent == "tts":
-            try:
-                await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.RECORD_VOICE)
-            except Exception:
-                pass
-            await _safe_status(status_message, "🎙 در حال ضبط ویس فارسی...")
+            _fire_and_forget(context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.RECORD_VOICE))
+            await _ensure_status("🎙 در حال ضبط ویس فارسی...")
             if replied_text and (not payload or len(current_text) <= 35):
                 tts_text = replied_text
             else:
@@ -825,34 +889,26 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await _safe_delete(status_message)
             return
 
-        # --- مسیر D: تولید موزیک (ACE-Music-V1-Flash با چرخش چند اکانت HF) ---
+        # --- مسیر D: تولید موزیک ---
         if intent == "music":
             if user_id in active_music_users:
-                await _safe_status(
-                    status_message,
-                    "⏳ یک درخواست موزیک برای شما در حال پردازش است؛ لطفاً تا پایان آن صبر کنید.",
+                await _ensure_status(
+                    "⏳ یک درخواست موزیک برای شما در حال پردازش است؛ لطفاً تا پایان آن صبر کنید."
                 )
                 return
 
             ok, left = await check_and_increment_quota(user_id, "music", DAILY_MUSIC_LIMIT)
             if not ok:
-                await _safe_status(
-                    status_message,
+                await _ensure_status(
                     f"⚠️ سهمیه روزانه ساخت موزیک شما ({DAILY_MUSIC_LIMIT} آهنگ در روز) تمام شده است.\n"
-                    "فردا بعد از ساعت ۰۰:۰۰ به وقت تهران سهمیه شما دوباره شارژ می‌شود.",
+                    "فردا بعد از ساعت ۰۰:۰۰ به وقت تهران سهمیه شما دوباره شارژ می‌شود."
                 )
                 return
 
             active_music_users.add(user_id)
             try:
-                try:
-                    await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.RECORD_VOICE)
-                except Exception:
-                    pass
-                await _safe_status(
-                    status_message,
-                    "🎵 در حال ساخت موزیک اختصاصی (حدود ۳۰ تا ۹۰ ثانیه زمان می‌برد)...",
-                )
+                _fire_and_forget(context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.RECORD_VOICE))
+                await _ensure_status("🎵 در حال ساخت موزیک اختصاصی (حدود ۳۰ تا ۹۰ ثانیه زمان می‌برد)...")
                 music_bytes, ext, _, engine_info = await generate_music(
                     payload, route["music_style"], route["lyrics"]
                 )
@@ -891,12 +947,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 active_music_users.discard(user_id)
             return
 
-        # --- مسیر E: چت متنی و تحلیل تصویر ---
-        try:
-            await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
-        except Exception:
-            pass
-
+        # --- مسیر E: چت متنی و تحلیل تصویر (با انیمیشن درخشان Thinking + تایپ زنده sendMessageDraft) ---
         if replied and replied_text and current_text:
             final_prompt = (
                 f"متن/کپشن پیامی که کاربر به آن ریپلای کرده:\n«{replied_text}»\n\n"
@@ -919,7 +970,62 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             b64_img = base64.b64encode(img_bytes_list[0]).decode("utf-8")
             image_data_url = f"data:{img_mime};base64,{b64_img}"
 
-        reply = await generate_ai_reply(user_id, final_prompt, image_data_url, status_message)
+        # اگر از مرحله ویس پیام وضعیت داشتیم، پاکش می‌کنیم تا حباب درخشان Draft تمیز نمایش داده شود
+        if is_private and status_message is not None:
+            await _safe_delete(status_message)
+            status_message = None
+
+        draft_id: int | None = None
+        first_token_event = asyncio.Event()
+        thinking_task: asyncio.Task | None = None
+
+        if is_private:
+            candidate_draft_id = (msg.message_id % 2_000_000_000) or 1
+            if await send_message_draft(chat_id, candidate_draft_id, "💭 Thinking"):
+                draft_id = candidate_draft_id
+                t_start = time.monotonic()
+
+                async def _thinking_ticker() -> None:
+                    while not first_token_event.is_set():
+                        await asyncio.sleep(1.0)
+                        if first_token_event.is_set():
+                            break
+                        elapsed_s = int(time.monotonic() - t_start)
+                        await send_message_draft(
+                            chat_id,
+                            candidate_draft_id,
+                            f"💭 Thinking\n{elapsed_s}s · reasoning...",
+                        )
+                        if elapsed_s % 4 == 0:
+                            _fire_and_forget(
+                                context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+                            )
+
+                thinking_task = asyncio.create_task(_thinking_ticker())
+
+        # پشتیبان خودکار برای گروه‌ها یا در صورت عدم پشتیبانی از Draft
+        if draft_id is None and status_message is None:
+            await _ensure_status("⏳")
+
+        try:
+            reply = await generate_ai_reply(
+                user_id,
+                chat_id,
+                final_prompt,
+                image_data_url,
+                status_message,
+                draft_id=draft_id,
+                first_token_event=first_token_event,
+            )
+        finally:
+            first_token_event.set()
+            if thinking_task:
+                thinking_task.cancel()
+                try:
+                    await thinking_task
+                except asyncio.CancelledError:
+                    pass
+
         await safe_edit_or_send(status_message, reply, update, add_tts_button=True)
 
     except Exception as exc:
