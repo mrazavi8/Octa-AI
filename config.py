@@ -42,7 +42,8 @@ BRAND_NAME = clean_env("BRAND_NAME", "استودیو اکتا")
 BRAND_BIO = clean_env("BRAND_BIO", "تخصصی در زمینه طراحی سایت، برندینگ و طراحی گرافیک")
 ADMIN_USER_ID = safe_int("ADMIN_USER_ID", 0)
 
-MAX_HISTORY = safe_int("MAX_HISTORY", 10)
+# ۲۰ پیام در کل = ۱۰ پیام کاربر + ۱۰ پاسخ ربات (۱۰ نوبت کامل گفت‌وگو)
+MAX_HISTORY = safe_int("MAX_HISTORY", 20)
 STREAM_EDIT_INTERVAL = 0.85
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_AUDIO_BYTES = 24 * 1024 * 1024
