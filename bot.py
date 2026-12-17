@@ -1039,6 +1039,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 "intent": "chat",
                 "payload": current_text,
                 "search_queries": [],
+                "display_titles": [],
                 "voice_gender": "female",
                 "music_style": "",
                 "lyrics": "",
@@ -1056,27 +1057,31 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         # --- مسیر 0: جستجو و دانلود مستقیم عکس واقعی از گوگل ---
         if intent == "search_image":
             queries = route.get("search_queries") or ([payload] if payload else [])
+            display_titles = route.get("display_titles") or queries
             _fire_and_forget(context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO))
             await _ensure_status("🔎 در حال جستجو و دانلود عکس‌های باکیفیت...")
 
-            photos, engine = await search_and_download_images(queries, user_id=user_id)
+            photos, engine = await search_and_download_images(
+                queries, user_id=user_id, labels=display_titles
+            )
             if not photos:
                 await _ensure_status(
-                    "نتونستم عکس باکیفیتی برای این مورد دانلود کنم؛ لطفاً اسم دقیق محصول یا موضوع رو واضح‌تر بنویس تا دوباره بگردم."
+                    "نتونستم عکس جدید و باکیفیتی برای این مورد پیدا کنم؛ لطفاً اسم دقیق‌تر یا زاویه دیگری رو بنویس تا دوباره بگردم."
                 )
                 return
 
             unique_labels: list[str] = []
             for p in photos:
-                q_lbl = p["query"]
-                if q_lbl not in unique_labels:
-                    unique_labels.append(q_lbl)
+                lbl = (p.get("label") or p.get("query") or "").strip()
+                if lbl and lbl not in unique_labels:
+                    unique_labels.append(lbl)
 
+            # کپشن کوتاه، تمیز و حرفه‌ای (بدون چاپ کلیدواژه‌های جستجو)
             if len(unique_labels) == 1:
-                album_caption = f"📸 <b>{html.escape(unique_labels[0])}</b>\n🤖 {BOT_USERNAME}"
+                album_caption = f"🖼 <b>{html.escape(unique_labels[0])}</b>\n\n🤖 {BOT_USERNAME}"
             else:
-                lines = [f"{idx}. {html.escape(lbl)}" for idx, lbl in enumerate(unique_labels, start=1)]
-                album_caption = "📸 <b>تصاویر درخواستی (به ترتیب):</b>\n" + "\n".join(lines) + f"\n\n🤖 {BOT_USERNAME}"
+                lines = [f"• {html.escape(lbl)}" for lbl in unique_labels]
+                album_caption = "🖼 <b>تصاویر درخواستی:</b>\n" + "\n".join(lines) + f"\n\n🤖 {BOT_USERNAME}"
 
             if len(photos) == 1:
                 await _tg_retry(
@@ -1111,11 +1116,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await _safe_delete(status_message)
             last_success_info = f"Image Search ({engine} - {len(photos)} عکس)"
 
-            # ثبت در حافظه چت تا سؤالات بعدی کاربر درباره همین عکس‌ها دقیق جواب داده شود
             history.append({"role": "user", "content": current_text})
             history.append({
                 "role": "assistant",
-                "content": f"[تصاویر واقعی از گوگل برای این موارد دانلود و ارسال شد: {', '.join(unique_labels)}]",
+                "content": f"[تصاویر واقعی برای این موارد ارسال شد: {', '.join(unique_labels)}]",
             })
             _fire_and_forget(save_user_history(user_id, list(history)))
             return
@@ -1183,216 +1187,4 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         # --- مسیر C: تولید ویس فارسی ---
         if intent == "tts":
             _fire_and_forget(context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.RECORD_VOICE))
-            await _ensure_status("🎙 در حال ضبط ویس فارسی...")
-            if replied_text and (not payload or len(current_text) <= 35):
-                tts_text = replied_text
-            else:
-                tts_text = payload or replied_text or current_text
-
-            ogg_bytes, engine = await generate_persian_voice(
-                tts_text, gender=route["voice_gender"]
-            )
-            last_success_info = f"TTS ({engine})"
-            await _tg_retry(
-                lambda: msg.reply_voice(
-                    voice=io.BytesIO(ogg_bytes),
-                    reply_to_message_id=msg.message_id,
-                    write_timeout=60,
-                    read_timeout=60,
-                ),
-                retries=3,
-            )
-            await _safe_delete(status_message)
-            return
-
-        # --- مسیر D: تولید موزیک ---
-        if intent == "music":
-            if user_id in active_music_users:
-                await _ensure_status(
-                    "⏳ یک درخواست موزیک برای شما در حال پردازش است؛ لطفاً تا پایان آن صبر کنید."
-                )
-                return
-
-            ok, left = await check_and_increment_quota(user_id, "music", DAILY_MUSIC_LIMIT)
-            if not ok:
-                await _ensure_status(
-                    f"⚠️ سهمیه روزانه ساخت موزیک شما ({DAILY_MUSIC_LIMIT} آهنگ در روز) تمام شده است.\n"
-                    "فردا بعد از ساعت ۰۰:۰۰ به وقت تهران سهمیه شما دوباره شارژ می‌شود."
-                )
-                return
-
-            active_music_users.add(user_id)
-            try:
-                _fire_and_forget(context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.RECORD_VOICE))
-                await _ensure_status("🎵 در حال ساخت موزیک اختصاصی (حدود ۳۰ تا ۹۰ ثانیه زمان می‌برد)...")
-                music_bytes, ext, _, engine_info = await generate_music(
-                    payload, route["music_style"], route["lyrics"]
-                )
-                last_success_info = f"Music ({engine_info})"
-
-                req_preview = html.escape((payload or current_text)[:120])
-                caption_lines = [
-                    "🎵 <b>موزیک اختصاصی شما آماده شد!</b>",
-                    f"🎼 <b>درخواست:</b> {req_preview}",
-                    f"✨ <b>ساخته شده توسط:</b> {html.escape(BRAND_NAME)}",
-                ]
-                if left <= 100:
-                    caption_lines.append(f"🎧 <b>سهمیه باقی‌مانده امروز:</b> {left} آهنگ")
-                caption_lines.append(f"\n🤖 {BOT_USERNAME}")
-                music_caption = "\n".join(caption_lines)
-
-                await _tg_retry(
-                    lambda: msg.reply_audio(
-                        audio=io.BytesIO(music_bytes),
-                        filename=f"octa_studio_music{ext}",
-                        title=f"ساخته شده توسط {BRAND_NAME}",
-                        performer=BOT_USERNAME,
-                        caption=music_caption,
-                        parse_mode=ParseMode.HTML,
-                        reply_to_message_id=msg.message_id,
-                        write_timeout=120,
-                        read_timeout=60,
-                    ),
-                    retries=3,
-                )
-                await _safe_delete(status_message)
-            except Exception:
-                await refund_quota(user_id, "music")
-                raise
-            finally:
-                active_music_users.discard(user_id)
-            return
-
-        # --- مسیر E: چت متنی (سریع یا تخصصی) و تحلیل تصویر با sendMessageDraft ---
-        if replied and replied_text and current_text:
-            final_prompt = (
-                f"متن/کپشن پیامی که کاربر به آن ریپلای کرده:\n«{replied_text}»\n\n"
-                f"درخواست کاربر:\n{current_text}"
-            )
-        elif is_forwarded and current_text:
-            prefix = (
-                "پیام فورواردی همراه با تصویر و متن/کپشن زیر:"
-                if img_bytes_list
-                else "کاربر این پیام را فوروارد کرده است (آن را بررسی، تحلیل یا پاسخ بده):"
-            )
-            final_prompt = f"{prefix}\n{current_text}"
-        elif current_text:
-            final_prompt = current_text
-        else:
-            final_prompt = "لطفاً این تصویر را بررسی و تحلیل کن."
-
-        image_data_url = None
-        if img_bytes_list:
-            b64_img = base64.b64encode(img_bytes_list[0]).decode("utf-8")
-            image_data_url = f"data:{img_mime};base64,{b64_img}"
-
-        if is_private and status_message is not None:
-            await _safe_delete(status_message)
-            status_message = None
-
-        draft_id: int | None = None
-        first_token_event = asyncio.Event()
-        thinking_task: asyncio.Task | None = None
-
-        if is_private:
-            candidate_draft_id = (msg.message_id % 2_000_000_000) or 1
-            if await send_message_draft(chat_id, candidate_draft_id, "💭 Thinking"):
-                draft_id = candidate_draft_id
-                t_start = time.monotonic()
-
-                async def _thinking_ticker() -> None:
-                    while not first_token_event.is_set():
-                        await asyncio.sleep(1.0)
-                        if first_token_event.is_set():
-                            break
-                        elapsed_s = int(time.monotonic() - t_start)
-                        await send_message_draft(
-                            chat_id,
-                            candidate_draft_id,
-                            f"💭 Thinking\n{elapsed_s}s · reasoning...",
-                        )
-                        if elapsed_s % 4 == 0:
-                            _fire_and_forget(
-                                context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
-                            )
-
-                thinking_task = asyncio.create_task(_thinking_ticker())
-
-        if draft_id is None and status_message is None:
-            await _ensure_status("⏳")
-
-        try:
-            reply = await generate_ai_reply(
-                user_id,
-                chat_id,
-                final_prompt,
-                image_data_url,
-                status_message,
-                history=history,
-                draft_id=draft_id,
-                first_token_event=first_token_event,
-                is_fast=is_fast_chat,
-            )
-        finally:
-            first_token_event.set()
-            if thinking_task:
-                thinking_task.cancel()
-                try:
-                    await thinking_task
-                except asyncio.CancelledError:
-                    pass
-
-        await safe_edit_or_send(status_message, reply, update, add_tts_button=True)
-
-    except Exception as exc:
-        logger.exception("خطای پیش‌بینی‌نشده در پردازش پیام: %s", exc)
-        await safe_edit_or_send(
-            status_message,
-            f"⚠️ در انجام این درخواست خطایی رخ داد:\n{str(exc)[:180]}",
-            update,
-        )
-
-
-def main() -> None:
-    if not TELEGRAM_BOT_TOKEN:
-        raise RuntimeError("متغیر TELEGRAM_BOT_TOKEN تعریف نشده است.")
-
-    app = (
-        ApplicationBuilder()
-        .token(TELEGRAM_BOT_TOKEN)
-        .concurrent_updates(True)
-        .http_version("1.1")
-        .get_updates_http_version("1.1")
-        .connect_timeout(30.0)
-        .read_timeout(60.0)
-        .write_timeout(120.0)
-        .pool_timeout(30.0)
-        .build()
-    )
-    app.add_handler(CommandHandler("start", start_command))
-    app.add_handler(CommandHandler("reset", reset_command))
-    app.add_handler(CommandHandler("debug", debug_command))
-    app.add_handler(CommandHandler("broadcast", broadcast_command))
-    app.add_handler(CallbackQueryHandler(tts_callback_handler, pattern="^tts_this$"))
-
-    supported_filters = (
-        (
-            filters.TEXT
-            | filters.PHOTO
-            | filters.CAPTION
-            | filters.Document.IMAGE
-            | filters.VOICE
-            | filters.AUDIO
-        )
-        & ~filters.COMMAND
-    )
-    app.add_handler(MessageHandler(supported_filters, handle_message))
-
-    logger.info("ربات چندرسانه‌ای %s با موفقیت اجرا شد.", BRAND_NAME)
-    app.run_polling(drop_pending_updates=True)
-
-
-if __name__ == "__main__":
-    main()
-
-# END_OF_BOT_FILE
+            await _ensure_status("🎙 در حال ضبط وی
