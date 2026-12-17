@@ -6,7 +6,7 @@ import logging
 import os
 import re
 import time
-from collections import defaultdict, deque
+from collections import deque
 
 import httpx
 from openai import (
@@ -53,12 +53,15 @@ from services.music import generate_music, get_music_pool_status
 from services.router import route_intent
 from services.storage import (
     check_and_increment_quota,
+    clear_user_history,
     get_all_users,
     get_storage_status,
     get_users_count,
+    load_user_history,
     refund_quota,
     register_user,
     remove_user,
+    save_user_history,
 )
 
 logging.basicConfig(
@@ -132,7 +135,6 @@ _INTERNAL_MODEL_LEAK_RE = re.compile(
     re.IGNORECASE,
 )
 
-user_histories: dict[int, deque] = defaultdict(lambda: deque(maxlen=MAX_HISTORY))
 disabled_models: set[tuple[str, str]] = set()
 model_cooldowns: dict[tuple[str, str], float] = {}
 last_errors: list[str] = []
@@ -258,7 +260,7 @@ async def send_message_draft(chat_id: int, draft_id: int, text: str) -> bool:
 
 
 def _fire_and_forget(coro) -> None:
-    """اجرای تسک‌های غیرضروری در پس‌زمینه بدون ایجاد تأخیر در پاسخ"""
+    """اجرای تسک‌های پس‌زمینه بدون ایجاد تأخیر در پاسخ"""
     task = asyncio.create_task(coro)
     task.add_done_callback(lambda t: t.exception() if not t.cancelled() and t.exception() else None)
 
@@ -594,6 +596,7 @@ async def generate_ai_reply(
     prompt_text: str,
     image_data_url: str | None,
     status_message: Message | None,
+    history: deque,
     draft_id: int | None = None,
     first_token_event: asyncio.Event | None = None,
     is_fast: bool = False,
@@ -605,9 +608,8 @@ async def generate_ai_reply(
     if not ordered:
         return "⚠️ هیچ کلید API هوش مصنوعی در تنظیمات سرور تعریف نشده است."
 
-    history = user_histories[user_id]
-    hist_slice = list(history)[-4:] if use_fast else list(history)
-    base_messages = [{"role": "system", "content": SYSTEM_PROMPT}] + hist_slice
+    # استفاده از کل حافظه فعال تا سقف MAX_HISTORY بدون برش اضافه
+    base_messages = [{"role": "system", "content": SYSTEM_PROMPT}] + list(history)
     current_errors: list[str] = []
 
     for ignore_cooldown in (False, True):
@@ -658,6 +660,7 @@ async def generate_ai_reply(
                     history_entry = f"[تصویر پیوست‌شده]\n{prompt_text}" if has_image else prompt_text
                     history.append({"role": "user", "content": history_entry})
                     history.append({"role": "assistant", "content": reply})
+                    _fire_and_forget(save_user_history(user_id, list(history)))
 
                     mode_tag = "Vision" if has_image else ("Fast" if use_fast else "Pro")
                     last_success_info = (
@@ -690,7 +693,7 @@ async def generate_ai_reply(
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
-    user_histories[user_id].clear()
+    await clear_user_history(user_id)
     _fire_and_forget(register_user(user_id))
 
     welcome_text = (
@@ -715,7 +718,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
-    user_histories[user_id].clear()
+    await clear_user_history(user_id)
     _fire_and_forget(register_user(user_id))
     await _tg_retry(
         lambda: update.message.reply_text(
@@ -775,6 +778,7 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"• HuggingFace Music: {html.escape(hf_status)}\n\n"
         f"<b>دیتابیس و کاربران:</b>\n"
         f"• وضعیت حافظه: {html.escape(storage_status)}\n"
+        f"• عمق حافظه چت: <b>{MAX_HISTORY}</b> پیام ({MAX_HISTORY // 2} نوبت گفت‌وگو)\n"
         f"• کل کاربران ثبت‌شده: <b>{users_total}</b> نفر\n\n"
         f"<b>آخرین پاسخ موفق:</b>\n{html.escape(last_success_info)}\n\n"
         f"<b>آخرین خطاها:</b>\n<code>{html.escape(errors_text)}</code>"
@@ -1012,6 +1016,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await _safe_delete(status_message)
             return
 
+        # بارگذاری حافظه گفت‌وگو (در پیام‌های بعدی آنی از RAM خوانده می‌شود)
+        history = await load_user_history(user_id)
+
         # سپر هویتی آنی: پاسخ فوری و قطعی به پرسش‌های «چه مدلی هستی / کی هستی»
         if is_model_identity_question(
             current_text,
@@ -1024,9 +1031,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 "می‌تونم در پاسخ به سؤالات، تحلیل تصاویر، تولید و ویرایش عکس، تولید ویس فارسی و ساخت موزیک اختصاصی کمکت کنم. "
                 "چطور می‌تونم امروز همراهت باشم؟"
             )
-            history = user_histories[user_id]
             history.append({"role": "user", "content": current_text})
             history.append({"role": "assistant", "content": identity_reply})
+            _fire_and_forget(save_user_history(user_id, list(history)))
             last_success_info = "Identity Guard (Instant - 0.01s)"
             await safe_edit_or_send(status_message, identity_reply, update, add_tts_button=True)
             return
@@ -1045,7 +1052,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             route = {"intent": "chat", "payload": current_text, "voice_gender": "female", "music_style": "", "lyrics": ""}
         else:
             route_input = current_text or "لطفاً این تصویر را بررسی و تحلیل کن."
-            route = await route_intent(route_input, has_image=bool(img_bytes_list))
+            route = await route_intent(
+                route_input,
+                has_image=bool(img_bytes_list),
+                recent_history=list(history),
+            )
             intent = route["intent"]
             payload = route["payload"]
 
@@ -1257,6 +1268,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 final_prompt,
                 image_data_url,
                 status_message,
+                history=history,
                 draft_id=draft_id,
                 first_token_event=first_token_event,
                 is_fast=is_fast_chat,
