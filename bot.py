@@ -821,7 +821,8 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     replied = msg.reply_to_message
-    direct_text = (msg.text or "").partition(" ")[2].strip()
+    # پشتیبانی از هم فاصله (Space) و هم خط جدید (Enter) بعد از دستور
+    direct_text = re.sub(r"^/\S+\s*", "", (msg.text or ""), count=1).strip()
     if not replied and not direct_text:
         await msg.reply_text(
             "📢 <b>راهنمای ارسال همگانی:</b>\n\n"
@@ -834,26 +835,29 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         )
         return
 
-    users = await get_all_users()
-    if not users:
-        await msg.reply_text(
-            "هنوز هیچ کاربری در دیتابیس ثبت نشده است.",
-            reply_to_message_id=msg.message_id,
-        )
-        return
-
+    status_msg: Message | None = None
     _broadcast_running = True
-    status_msg = await msg.reply_text(
-        f"📢 شروع ارسال همگانی برای <b>{len(users)}</b> کاربر...",
-        parse_mode=ParseMode.HTML,
-        reply_to_message_id=msg.message_id,
-    )
-
-    sent = 0
-    blocked = 0
-    failed = 0
-
     try:
+        users = await get_all_users()
+        if not users:
+            await msg.reply_text(
+                "هنوز هیچ کاربری در دیتابیس ثبت نشده است.",
+                reply_to_message_id=msg.message_id,
+            )
+            return
+
+        status_msg = await _tg_retry(
+            lambda: msg.reply_text(
+                f"📢 شروع ارسال همگانی برای <b>{len(users)}</b> کاربر...",
+                parse_mode=ParseMode.HTML,
+                reply_to_message_id=msg.message_id,
+            )
+        )
+
+        sent = 0
+        blocked = 0
+        failed = 0
+
         for idx, uid in enumerate(users, start=1):
             for attempt in range(2):
                 try:
@@ -897,17 +901,25 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                     f"✅ موفق: {sent} | 🚫 بلاک‌شده: {blocked} | ⚠️ خطا: {failed}",
                 )
 
-        await status_msg.edit_text(
-            f"✅ <b>ارسال همگانی با موفقیت تمام شد!</b>\n\n"
-            f"• کل لیست: <b>{len(users)}</b> نفر\n"
-            f"• ارسال موفق: <b>{sent}</b> نفر\n"
-            f"• بلاک‌شده (حذف از لیست): <b>{blocked}</b> نفر\n"
-            f"• خطای سایر: <b>{failed}</b> نفر",
-            parse_mode=ParseMode.HTML,
+        await _tg_retry(
+            lambda: status_msg.edit_text(
+                f"✅ <b>ارسال همگانی با موفقیت تمام شد!</b>\n\n"
+                f"• کل لیست: <b>{len(users)}</b> نفر\n"
+                f"• ارسال موفق: <b>{sent}</b> نفر\n"
+                f"• بلاک‌شده (حذف از لیست): <b>{blocked}</b> نفر\n"
+                f"• خطای سایر: <b>{failed}</b> نفر",
+                parse_mode=ParseMode.HTML,
+            )
         )
+    except Exception as exc:
+        logger.exception("خطا در ارسال همگانی: %s", exc)
+        err_text = f"⚠️ خطا در ارسال همگانی:\n{str(exc)[:220]}"
+        if status_msg:
+            await _safe_status(status_msg, err_text)
+        else:
+            await msg.reply_text(err_text, reply_to_message_id=msg.message_id)
     finally:
         _broadcast_running = False
-
 
 async def _voice_recording_indicator(
     bot,
