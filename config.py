@@ -82,11 +82,11 @@ CLOUDFLARE_API_TOKEN = clean_api_key("CLOUDFLARE_API_TOKEN")
 HF_TOKEN = clean_api_key("HF_TOKEN")
 BLAZE_API_KEY = clean_api_key("BLAZE_API_KEY")
 
-# --- تنظیمات اختصاصی ElevenLabs v4 TTS (قفل‌شده روی eleven_v4 + چند اکانت چرخشی) ---
-ELEVENLABS_API_KEYS = clean_api_key_list("ELEVENLABS_API_KEYS", "ELEVENLABS_API_KEY")
-ELEVENLABS_MODEL_ID = "eleven_v4"
-ELEVENLABS_VOICE_FEMALE = clean_env("ELEVENLABS_VOICE_FEMALE", "OZ0L6eISlOejga3XjDFt")  # Talia
-ELEVENLABS_VOICE_MALE = clean_env("ELEVENLABS_VOICE_MALE", "6WwXjDDEMyNmFG95zycZ")      # Eldrin
+# --- تنظیمات اختصاصی Fish Audio TTS (پشتیبانی از چند کلید چرخشی) ---
+FISH_AUDIO_API_KEYS = clean_api_key_list("FISH_AUDIO_API_KEYS", "FISH_AUDIO_API_KEY")
+FISH_AUDIO_MODEL = clean_env("FISH_AUDIO_MODEL", "s3-pro-free")
+FISH_VOICE_FEMALE = clean_env("FISH_VOICE_FEMALE", "")
+FISH_VOICE_MALE = clean_env("FISH_VOICE_MALE", "")
 
 # --- مدل‌های چندرسانه‌ای ---
 GROQ_STT_MODEL = clean_env("GROQ_STT_MODEL", "whisper-large-v3-turbo")
