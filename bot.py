@@ -909,11 +909,57 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         _broadcast_running = False
 
 
+async def _voice_recording_indicator(
+    bot,
+    chat_id: int,
+    stop_event: asyncio.Event,
+    draft_stop_event: asyncio.Event,
+    is_private: bool,
+) -> None:
+    """تمدید مداوم Recording Voice تا زمان ارسال ویس + نمایش فیلد درخشنده در چت خصوصی"""
+    draft_id: int | None = None
+    if is_private:
+        candidate_id = (int(time.time() * 1000) % 2_000_000_000) or 1
+        if await send_message_draft(chat_id, candidate_id, "🎙 در حال ضبط صدا..."):
+            draft_id = candidate_id
+
+    try:
+        await bot.send_chat_action(chat_id=chat_id, action=ChatAction.RECORD_VOICE)
+    except TelegramError:
+        pass
+
+    last_action = time.monotonic()
+    dots = (".", "..", "...")
+    step = 0
+
+    try:
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=1.0)
+                break
+            except asyncio.TimeoutError:
+                pass
+
+            now = time.monotonic()
+            if now - last_action >= 4.0:
+                try:
+                    await bot.send_chat_action(chat_id=chat_id, action=ChatAction.RECORD_VOICE)
+                except TelegramError:
+                    pass
+                last_action = now
+
+            if draft_id is not None and not draft_stop_event.is_set():
+                step = (step + 1) % 3
+                await send_message_draft(chat_id, draft_id, f"🎙 در حال ضبط صدا{dots[step]}")
+    except asyncio.CancelledError:
+        pass
+
+
 async def tts_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     global last_success_info
     query = update.callback_query
     try:
-        await query.answer("در حال تولید ویس فارسی... 🎙")
+        await query.answer("🎙 در حال ضبط صدا...")
     except TelegramError:
         pass
 
@@ -925,12 +971,23 @@ async def tts_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     if not text.strip():
         return
 
-    try:
-        _fire_and_forget(
-            context.bot.send_chat_action(chat_id=query.message.chat_id, action=ChatAction.RECORD_VOICE)
+    stop_event = asyncio.Event()
+    draft_stop_event = asyncio.Event()
+    is_private = query.message.chat.type == "private"
+    indicator_task = asyncio.create_task(
+        _voice_recording_indicator(
+            context.bot,
+            query.message.chat_id,
+            stop_event,
+            draft_stop_event,
+            is_private=is_private,
         )
+    )
+
+    try:
         ogg_bytes, engine = await generate_persian_voice(text, gender="female")
         last_success_info = f"TTS Button ({engine})"
+        draft_stop_event.set()
         await _tg_retry(
             lambda: query.message.reply_voice(
                 voice=io.BytesIO(ogg_bytes),
@@ -958,6 +1015,14 @@ async def tts_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                 reply_to_message_id=query.message.message_id,
             )
         except TelegramError:
+            pass
+    finally:
+        draft_stop_event.set()
+        stop_event.set()
+        indicator_task.cancel()
+        try:
+            await indicator_task
+        except asyncio.CancelledError:
             pass
 
 
@@ -1208,27 +1273,52 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
         # --- مسیر C: تولید ویس فارسی ---
         if intent == "tts":
-            _fire_and_forget(context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.RECORD_VOICE))
-            await _ensure_status("🎙 در حال ضبط ویس فارسی...")
             if replied_text and (not payload or len(current_text) <= 35):
                 tts_text = replied_text
             else:
                 tts_text = payload or replied_text or current_text
 
-            ogg_bytes, engine = await generate_persian_voice(
-                tts_text, gender=route["voice_gender"]
+            if is_private and status_message is not None:
+                await _safe_delete(status_message)
+                status_message = None
+            elif not is_private:
+                await _ensure_status("🎙 در حال ضبط صدا...")
+
+            stop_event = asyncio.Event()
+            draft_stop_event = asyncio.Event()
+            indicator_task = asyncio.create_task(
+                _voice_recording_indicator(
+                    context.bot,
+                    chat_id,
+                    stop_event,
+                    draft_stop_event,
+                    is_private=is_private,
+                )
             )
-            last_success_info = f"TTS ({engine})"
-            await _tg_retry(
-                lambda: msg.reply_voice(
-                    voice=io.BytesIO(ogg_bytes),
-                    reply_to_message_id=msg.message_id,
-                    write_timeout=60,
-                    read_timeout=60,
-                ),
-                retries=3,
-            )
-            await _safe_delete(status_message)
+            try:
+                ogg_bytes, engine = await generate_persian_voice(
+                    tts_text, gender=route["voice_gender"]
+                )
+                last_success_info = f"TTS ({engine})"
+                draft_stop_event.set()
+                await _tg_retry(
+                    lambda: msg.reply_voice(
+                        voice=io.BytesIO(ogg_bytes),
+                        reply_to_message_id=msg.message_id,
+                        write_timeout=60,
+                        read_timeout=60,
+                    ),
+                    retries=3,
+                )
+                await _safe_delete(status_message)
+            finally:
+                draft_stop_event.set()
+                stop_event.set()
+                indicator_task.cancel()
+                try:
+                    await indicator_task
+                except asyncio.CancelledError:
+                    pass
             return
 
         # --- مسیر D: تولید موزیک ---
