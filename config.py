@@ -82,18 +82,16 @@ CLOUDFLARE_API_TOKEN = clean_api_key("CLOUDFLARE_API_TOKEN")
 HF_TOKEN = clean_api_key("HF_TOKEN")
 BLAZE_API_KEY = clean_api_key("BLAZE_API_KEY")
 
-# --- تنظیمات ElevenLabs TTS (پشتیبانی از چند اکانت چرخشی) ---
+# --- تنظیمات اختصاصی ElevenLabs v4 TTS (قفل‌شده روی eleven_v4 + چند اکانت چرخشی) ---
 ELEVENLABS_API_KEYS = clean_api_key_list("ELEVENLABS_API_KEYS", "ELEVENLABS_API_KEY")
-ELEVENLABS_API_KEY = ELEVENLABS_API_KEYS[0] if ELEVENLABS_API_KEYS else ""
-ELEVENLABS_MODEL_ID = clean_env("ELEVENLABS_MODEL_ID", "eleven_v4_turbo")
-ELEVENLABS_VOICE_FEMALE = clean_env("ELEVENLABS_VOICE_FEMALE", "EXAVITQu4vr4xnSDxMaL")  # Sarah
-ELEVENLABS_VOICE_MALE = clean_env("ELEVENLABS_VOICE_MALE", "JBFqnCBsd6RMkjVDRZzb")      # George
+ELEVENLABS_MODEL_ID = "eleven_v4"
+ELEVENLABS_VOICE_FEMALE = clean_env("ELEVENLABS_VOICE_FEMALE", "OZ0L6eISlOejga3XjDFt")  # Talia
+ELEVENLABS_VOICE_MALE = clean_env("ELEVENLABS_VOICE_MALE", "6WwXjDDEMyNmFG95zycZ")      # Eldrin
 
 # --- مدل‌های چندرسانه‌ای ---
 GROQ_STT_MODEL = clean_env("GROQ_STT_MODEL", "whisper-large-v3-turbo")
 GROQ_ROUTER_MODEL = clean_env("GROQ_ROUTER_MODEL", "openai/gpt-oss-20b")
 GEMINI_AUDIO_MODEL = clean_env("GEMINI_AUDIO_MODEL", "gemini-flash-latest")
-GEMINI_TTS_MODEL = clean_env("GEMINI_TTS_MODEL", "gemini-2.5-flash-preview-tts")
 CF_TXT2IMG_MODEL = clean_env("CF_TXT2IMG_MODEL", "@cf/black-forest-labs/flux-1-schnell")
 CF_IMG2IMG_MODEL = clean_env("CF_IMG2IMG_MODEL", "@cf/black-forest-labs/flux-2-dev")
 BLAZE_IMAGE_MODEL = clean_env("BLAZE_IMAGE_MODEL", "free/gpt-image-2")
