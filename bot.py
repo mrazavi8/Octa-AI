@@ -18,7 +18,7 @@ from openai import (
     PermissionDeniedError,
     RateLimitError,
 )
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Message, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Message, MessageEntity, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import (
@@ -793,6 +793,48 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     )
 
 
+def _extract_broadcast_text_and_entities(msg: Message) -> tuple[str, list[MessageEntity]]:
+    """استخراج متن و حفظ کامل فرمت‌های تلگرام (بولد، ایتالیک، لینک، اسپویلر...) با محاسبه دقیق UTF-16"""
+    raw_text = msg.text or ""
+    m = re.match(r"^/\S+\s*", raw_text)
+    if not m:
+        return "", []
+
+    prefix = m.group(0)
+    direct_text = raw_text[m.end():].rstrip()
+    if not direct_text:
+        return "", []
+
+    prefix_u16 = len(prefix.encode("utf-16-le")) // 2
+    text_u16 = len(direct_text.encode("utf-16-le")) // 2
+    shifted: list[MessageEntity] = []
+
+    for ent in (msg.entities or ()):
+        if ent.type == "bot_command" and ent.offset == 0:
+            continue
+        start = ent.offset - prefix_u16
+        end = start + ent.length
+        if end <= 0 or start >= text_u16:
+            continue
+        new_start = max(0, start)
+        new_end = min(text_u16, end)
+        new_len = new_end - new_start
+        if new_len <= 0:
+            continue
+        shifted.append(
+            MessageEntity(
+                type=ent.type,
+                offset=new_start,
+                length=new_len,
+                url=ent.url,
+                user=ent.user,
+                language=ent.language,
+                custom_emoji_id=ent.custom_emoji_id,
+            )
+        )
+    return direct_text, shifted
+
+
 async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     global _broadcast_running
     msg = update.message
@@ -821,15 +863,18 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     replied = msg.reply_to_message
-    # پشتیبانی از هم فاصله (Space) و هم خط جدید (Enter) بعد از دستور
-    direct_text = re.sub(r"^/\S+\s*", "", (msg.text or ""), count=1).strip()
+    direct_text, direct_entities = _extract_broadcast_text_and_entities(msg)
+    use_forward = bool(replied and direct_text.lower() in ("forward", "fwd", "f"))
+
     if not replied and not direct_text:
         await msg.reply_text(
             "📢 <b>راهنمای ارسال همگانی:</b>\n\n"
-            "• <b>روش ۱ (پیشنهادی برای عکس، موزیک نمونه یا متن فرمت‌شده):</b>\n"
-            "  پیام دلخواهتان را در ربات بفرستید، روی آن <b>ریپلای</b> کنید و بنویسید <code>/broadcast</code>\n\n"
-            "• <b>روش ۲ (متن ساده):</b>\n"
-            "  بنویسید: <code>/broadcast متن اطلاعیه شما...</code>",
+            "• <b>روش ۱ (کپی تمیز بدون نام فرستنده — عکس، موزیک و متن فرمت‌شده):</b>\n"
+            "  پیام را بفرستید، رویش <b>ریپلای</b> کنید و بنویسید <code>/broadcast</code>\n\n"
+            "• <b>روش ۲ (حفظ کامل اموجی‌های متحرک پرمیوم):</b>\n"
+            "  روی پیام (یا پست فورواردی از کانالتان) <b>ریپلای</b> کنید و بنویسید <code>/broadcast forward</code>\n\n"
+            "• <b>روش ۳ (ارسال مستقیم با حفظ بولد/ایتالیک/لینک):</b>\n"
+            "  بنویسید: <code>/broadcast متن فرمت‌شده شما...</code>",
             parse_mode=ParseMode.HTML,
             reply_to_message_id=msg.message_id,
         )
@@ -846,9 +891,10 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             )
             return
 
+        mode_label = "فوروارد (با اموجی پرمیوم)" if use_forward else ("کپی پیام" if replied else "متن فرمت‌شده")
         status_msg = await _tg_retry(
             lambda: msg.reply_text(
-                f"📢 شروع ارسال همگانی برای <b>{len(users)}</b> کاربر...",
+                f"📢 شروع ارسال همگانی ({mode_label}) برای <b>{len(users)}</b> کاربر...",
                 parse_mode=ParseMode.HTML,
                 reply_to_message_id=msg.message_id,
             )
@@ -862,13 +908,24 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             for attempt in range(2):
                 try:
                     if replied:
-                        await context.bot.copy_message(
-                            chat_id=uid,
-                            from_chat_id=msg.chat_id,
-                            message_id=replied.message_id,
-                        )
+                        if use_forward:
+                            await context.bot.forward_message(
+                                chat_id=uid,
+                                from_chat_id=msg.chat_id,
+                                message_id=replied.message_id,
+                            )
+                        else:
+                            await context.bot.copy_message(
+                                chat_id=uid,
+                                from_chat_id=msg.chat_id,
+                                message_id=replied.message_id,
+                            )
                     else:
-                        await context.bot.send_message(chat_id=uid, text=direct_text)
+                        await context.bot.send_message(
+                            chat_id=uid,
+                            text=direct_text,
+                            entities=direct_entities or None,
+                        )
                     sent += 1
                     break
                 except RetryAfter as exc:
@@ -920,6 +977,7 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             await msg.reply_text(err_text, reply_to_message_id=msg.message_id)
     finally:
         _broadcast_running = False
+
 
 async def _voice_recording_indicator(
     bot,
@@ -1500,8 +1558,9 @@ def main() -> None:
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("reset", reset_command))
     app.add_handler(CommandHandler("debug", debug_command))
-    app.add_handler(CommandHandler("broadcast", broadcast_command))
     app.add_handler(CommandHandler(["broadcast", "brodcast"], broadcast_command))
+    app.add_handler(CallbackQueryHandler(tts_callback_handler, pattern="^tts_this$"))
+
     supported_filters = (
         (
             filters.TEXT
