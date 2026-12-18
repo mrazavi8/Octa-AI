@@ -1501,8 +1501,7 @@ def main() -> None:
     app.add_handler(CommandHandler("reset", reset_command))
     app.add_handler(CommandHandler("debug", debug_command))
     app.add_handler(CommandHandler("broadcast", broadcast_command))
-    app.add_handler(CallbackQueryHandler(tts_callback_handler, pattern="^tts_this$"))
-
+    app.add_handler(CommandHandler(["broadcast", "brodcast"], broadcast_command))
     supported_filters = (
         (
             filters.TEXT
