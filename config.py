@@ -1,4 +1,5 @@
 import os
+import re
 from openai import AsyncOpenAI
 
 
@@ -20,6 +21,24 @@ def safe_int(name: str, default: int) -> int:
 def clean_api_key(name: str) -> str:
     val = clean_env(name)
     return val[7:].strip() if val.lower().startswith("bearer ") else val
+
+
+def clean_api_key_list(multi_env: str, single_env: str = "") -> list[str]:
+    """خواندن لیست کلیدهای API جداشده با کاما یا خط جدید (همراه با پشتیبانی از کلید تکی)"""
+    keys: list[str] = []
+    raw_multi = clean_env(multi_env)
+    if raw_multi:
+        for item in re.split(r"[\s,]+", raw_multi):
+            k = item.strip().strip('"').strip("'")
+            if k.lower().startswith("bearer "):
+                k = k[7:].strip()
+            if k and k not in keys:
+                keys.append(k)
+    if single_env:
+        single = clean_api_key(single_env)
+        if single and single not in keys:
+            keys.append(single)
+    return keys
 
 
 def mask_key(key: str) -> str:
@@ -62,6 +81,13 @@ CLOUDFLARE_ACCOUNT_ID = clean_env("CLOUDFLARE_ACCOUNT_ID")
 CLOUDFLARE_API_TOKEN = clean_api_key("CLOUDFLARE_API_TOKEN")
 HF_TOKEN = clean_api_key("HF_TOKEN")
 BLAZE_API_KEY = clean_api_key("BLAZE_API_KEY")
+
+# --- تنظیمات ElevenLabs TTS (پشتیبانی از چند اکانت چرخشی) ---
+ELEVENLABS_API_KEYS = clean_api_key_list("ELEVENLABS_API_KEYS", "ELEVENLABS_API_KEY")
+ELEVENLABS_API_KEY = ELEVENLABS_API_KEYS[0] if ELEVENLABS_API_KEYS else ""
+ELEVENLABS_MODEL_ID = clean_env("ELEVENLABS_MODEL_ID", "eleven_v4_turbo")
+ELEVENLABS_VOICE_FEMALE = clean_env("ELEVENLABS_VOICE_FEMALE", "EXAVITQu4vr4xnSDxMaL")  # Sarah
+ELEVENLABS_VOICE_MALE = clean_env("ELEVENLABS_VOICE_MALE", "JBFqnCBsd6RMkjVDRZzb")      # George
 
 # --- مدل‌های چندرسانه‌ای ---
 GROQ_STT_MODEL = clean_env("GROQ_STT_MODEL", "whisper-large-v3-turbo")
