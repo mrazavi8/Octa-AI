@@ -47,7 +47,12 @@ from config import (
     TELEGRAM_BOT_TOKEN,
     mask_key,
 )
-from services.audio import generate_persian_voice, transcribe_voice
+from services.audio import (
+    generate_persian_voice,
+    get_last_tts_error,
+    get_tts_pool_status,
+    transcribe_voice,
+)
 from services.image_search import get_image_search_status, search_and_download_images
 from services.media import edit_image, generate_image
 from services.music import generate_music, get_music_pool_status
@@ -751,10 +756,16 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     cf_status = "✅ فعال" if (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN) else "❌ غیرفعال"
     blaze_status = f"✅ فعال [{mask_key(BLAZE_API_KEY)}]" if BLAZE_API_KEY else "⚪ تنظیم نشده"
     hf_status = get_music_pool_status()
+    tts_status = get_tts_pool_status()
+    tts_err = get_last_tts_error()
     img_search_status = get_image_search_status()
     users_total = await get_users_count()
     storage_status = get_storage_status()
-    errors_text = "\n".join(f"• {e}" for e in last_errors[-6:]) if last_errors else "خطایی ثبت نشده است."
+
+    all_errs = list(last_errors[-6:])
+    if tts_err:
+        all_errs.append(f"ElevenLabs TTS: {tts_err}")
+    errors_text = "\n".join(f"• {e}" for e in all_errs) if all_errs else "خطایی ثبت نشده است."
 
     msg = (
         f"<b>سرویس‌های چت و ویژن:</b>\n{html.escape(provider_summary)}\n"
@@ -764,6 +775,7 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"• Cloudflare Image/Edit: {cf_status}\n"
         f"• BlazeAPI Failover: {blaze_status}\n"
         f"• Google Image Search: {html.escape(img_search_status)}\n"
+        f"• ElevenLabs TTS: {html.escape(tts_status)}\n"
         f"• HuggingFace Music: {html.escape(hf_status)}\n\n"
         f"<b>دیتابیس و کاربران:</b>\n"
         f"• وضعیت حافظه: {html.escape(storage_status)}\n"
@@ -930,9 +942,19 @@ async def tts_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         )
     except Exception as exc:
         logger.error("خطا در دکمه ویس: %s", exc)
+        is_admin = bool(
+            ADMIN_USER_ID
+            and update.effective_user
+            and update.effective_user.id == ADMIN_USER_ID
+        )
+        err_reply = (
+            f"⚠️ خطای ویس:\n{str(exc)[:220]}"
+            if is_admin
+            else "تولید ویس با خطا مواجه شد؛ لطفاً دوباره امتحان کن."
+        )
         try:
             await query.message.reply_text(
-                "تولید ویس با خطا مواجه شد؛ لطفاً دوباره امتحان کن.",
+                err_reply,
                 reply_to_message_id=query.message.message_id,
             )
         except TelegramError:
