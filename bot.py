@@ -764,7 +764,7 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     all_errs = list(last_errors[-6:])
     if tts_err:
-        all_errs.append(f"ElevenLabs TTS: {tts_err}")
+        all_errs.append(f"Fish Audio TTS: {tts_err}")
     errors_text = "\n".join(f"• {e}" for e in all_errs) if all_errs else "خطایی ثبت نشده است."
 
     msg = (
@@ -775,7 +775,7 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"• Cloudflare Image/Edit: {cf_status}\n"
         f"• BlazeAPI Failover: {blaze_status}\n"
         f"• Google Image Search: {html.escape(img_search_status)}\n"
-        f"• ElevenLabs TTS: {html.escape(tts_status)}\n"
+        ​f"• Fish Audio TTS: {html.escape(tts_status)}\n"
         f"• HuggingFace Music: {html.escape(hf_status)}\n\n"
         f"<b>دیتابیس و کاربران:</b>\n"
         f"• وضعیت حافظه: {html.escape(storage_status)}\n"
