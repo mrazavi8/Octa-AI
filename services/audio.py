@@ -189,6 +189,7 @@ async def _fish_audio_tts(
     resolved_voice_id = (voice_id or "").strip() or _pick_voice_id(gender)
     if resolved_voice_id:
         payload["reference_id"] = resolved_voice_id
+
     resp = await _get_fish_http().post(
         FISH_TTS_URL,
         headers=headers,
@@ -202,7 +203,7 @@ async def _fish_audio_tts(
 
 
 async def generate_persian_voice(
-    text: str, gender: str = "female"
+    text: str, gender: str = "female", voice_id: str = ""
 ) -> tuple[bytes, str]:
     global _last_tts_error
     clean = _clean_text_for_tts(text)
@@ -221,7 +222,7 @@ async def generate_persian_voice(
     errors: list[str] = []
     for acc_num, api_key in ordered_keys:
         try:
-            mp3 = await _fish_audio_tts(api_key, clean, gender)
+            mp3 = await _fish_audio_tts(api_key, clean, gender, voice_id=voice_id)
             ogg = await _to_telegram_ogg(mp3, ext=".mp3")
             _fish_cooldowns.pop(api_key, None)
             _last_tts_error = ""
