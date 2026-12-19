@@ -1,6 +1,5 @@
 import json
 import logging
-import os
 import re
 import httpx
 
@@ -173,7 +172,6 @@ def get_opposite_gender_voice(prefs: dict, current_gender: str) -> dict | None:
     return get_voice_for_gender(prefs, other)
 
 
-# --- ارتباط سبک با Upstash Redis ---
 def _get_redis_http() -> httpx.AsyncClient:
     global _redis_http
     if _redis_http is None or _redis_http.is_closed:
@@ -273,7 +271,6 @@ async def save_sample_file_id(voice: dict, file_id: str) -> None:
     await _redis_cmd("SET", ckey, file_id)
 
 
-# --- اولویت‌بندی ۳ مرحله‌ای برای پیام‌های متنی ---
 _MALE_HINT_RE = re.compile(
     r"(?:با\s+صدای|صدای|گوینده)\s*(?:مرد(?:انه|ونه)?|آقا|پسر(?:انه|ونه)?)"
     r"|\b(?:مردانه|مردونه|male|man\s+voice)\b",
@@ -296,7 +293,6 @@ def resolve_voice_for_text(user_text: str, prefs: dict) -> tuple[dict, bool]:
     active = get_active_voice(prefs)
     norm_text = (user_text or "").replace("ي", "ی").replace("ك", "ک").strip()
 
-    # ۱-الف: اشاره صریح به نام یا سبک یک گوینده مشخص (مثلاً «با صدای مریم» یا «با لحن رسمی»)
     for v in VOICE_CATALOG:
         vname = re.escape(v["name"])
         if re.search(rf"(?:با\s+صدای|صدای|گوینده)\s+{vname}\b", norm_text, re.IGNORECASE):
@@ -306,7 +302,6 @@ def resolve_voice_for_text(user_text: str, prefs: dict) -> tuple[dict, bool]:
             if re.search(rf"(?:با\s+(?:لحن|صدای|سبک))\s+{vstyle}\b", norm_text, re.IGNORECASE):
                 return v, (v["key"] != active["key"])
 
-    # ۱-ب: اشاره صریح به جنسیت (استفاده از گوینده انتخابیِ همان جنسیت، بدون رندوم)
     if _MALE_HINT_RE.search(norm_text):
         chosen = get_voice_for_gender(prefs, "male")
         return chosen, (chosen["key"] != active["key"])
@@ -314,5 +309,6 @@ def resolve_voice_for_text(user_text: str, prefs: dict) -> tuple[dict, bool]:
         chosen = get_voice_for_gender(prefs, "female")
         return chosen, (chosen["key"] != active["key"])
 
-    # ۲ و ۳: پیش‌فرض کاربر یا پیش‌فرض کلی ربات
     return active, False
+
+# END_OF_VOICES_FILE
