@@ -71,6 +71,17 @@ _LYRICS_OR_INFO_RE = re.compile(
     r"(?:متن\s*(?:آهنگ|اهنگ|موزیک|ترانه)|شعر\s*(?:آهنگ|ترانه)|ترجمه\s*(?:آهنگ|موزیک)|معنی\s*(?:آهنگ|موزیک)|درباره\s*(?:آهنگ|موزیک)|تاریخ\s*انتشار|کدوم\s*آلبوم|lyrics|meaning)",
     re.IGNORECASE,
 )
+_STRONG_DOWNLOAD_ACTION_RE = re.compile(
+    r"(?:دانلود|بفرست(?:ی|ید)?|پخش\s*کن|گوش\s*بدم|download|play)",
+    re.IGNORECASE,
+)
+_NON_MUSIC_MEDIA_RE = re.compile(
+    r"(?:عکس|تصویر|ویدیو|ویدئو|فیلم|کلیپ|استیکر|گیف|ویس|صدا|فایل|پاورپوینت|اکسل|ورد|"
+    r"پی\s*دی\s*اف|pdf|zip|rar|apk|برنامه|اپلیکیشن|نرم\s*افزار|بازی|فونت|کتاب|جزوه|مقاله|"
+    r"کد|اسکریپت|پرامپت|لوگو|پوستر|بنر|لینک|سایت|آدرس|شماره|قیمت|لیست|جدول|متن|خلاصه|توضیح|مثال|ایده|"
+    r"image|photo|picture|video|movie|clip|app|software|game|book|code|link|file)",
+    re.IGNORECASE,
+)
 
 # سایت‌های معتبر ایرانی که لینک مستقیم MP3 تمیز می‌دهند (اولویت بالاتر)
 _PREFERRED_FA_DOMAINS = (
@@ -248,11 +259,23 @@ def _might_be_music_search(text: str) -> bool:
         return False
     if _AI_CREATE_RE.search(norm) and not re.search(r"(?:دانلود|بفرست|send|download)", norm, re.IGNORECASE):
         return False
+
+    words = norm.split()
     has_music_word = bool(_MUSIC_TRIGGER_RE.search(norm))
     has_action = bool(_MUSIC_ACTION_RE.search(norm))
-    # عبارت‌هایی مثل «موزیک عبور از محسن یگانه رو بفرست» یا «آهنگ بهت قول میدم محسن یگانه»
-    if has_music_word and (has_action or len(norm.split()) <= 10):
+
+    # مسیر ۱: کاربر صراحتاً کلمه آهنگ/موزیک/ریمیکس/mp3 را گفته
+    if has_music_word and (has_action or len(words) <= 10):
         return True
+
+    # مسیر ۲: بدون کلمه «موزیک» ولی دارای فعل دانلود/بفرست/پخش (مثل «دانلود mockingbirds از eminem»)
+    if (
+        2 <= len(words) <= 9
+        and _STRONG_DOWNLOAD_ACTION_RE.search(norm)
+        and not _NON_MUSIC_MEDIA_RE.search(norm)
+    ):
+        return True
+
     return False
 
 
@@ -326,7 +349,8 @@ async def detect_music_search_request(
         "- Set is_music_search=false if user asks for lyrics, translation, story, chords, or info about a song.\n"
         "- Set is_ambiguous=true ONLY when no specific song title is given (e.g. 'یه آهنگ از محسن یگانه بفرست' or 'یک موزیک غمگین از شادمهر').\n"
         "- Set is_ambiguous=false when a specific track title is mentioned (even without artist, e.g. 'آهنگ بهت قول میدم رو بفرست').\n"
-        "- For Persian songs, ALWAYS provide accurate natural Finglish/English spelling for song_title_en and artist_en (e.g. عبور -> Oboor, محسن یگانه -> Mohsen Yeganeh)."
+        "- For Persian songs, ALWAYS provide accurate natural Finglish/English spelling for song_title_en and artist_en (e.g. عبور -> Oboor, محسن یگانه -> Mohsen Yeganeh).\n"
+        "- The user may omit the word 'music/song' and only write 'دانلود [title] از [artist]' (e.g. 'دانلود mockingbirds از eminem'); set is_music_search=true whenever it clearly refers to a real song, and false for apps, movies, books, or general files."
     )
 
     user_payload = f"پیام کاربر: {user_text}"
@@ -582,7 +606,7 @@ async def _download_persian_mp3_via_serper(meta: dict) -> tuple[bytes, str, str]
         return None
 
     scored_pages = sorted(
-        [( _score_fa_page(str(item.get("link") or "")), str(item.get("link") or "") ) for item in organic],
+        [(_score_fa_page(str(item.get("link") or "")), str(item.get("link") or "")) for item in organic],
         key=lambda x: x[0],
         reverse=True,
     )
