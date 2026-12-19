@@ -69,6 +69,24 @@ from services.storage import (
     remove_user,
     save_user_history,
 )
+from services.voices import (
+    VOICE_CATALOG,
+    gender_emoji,
+    gender_label,
+    get_active_voice,
+    get_opposite_gender_voice,
+    get_sample_file_id,
+    get_user_voice_prefs,
+    get_voice_by_key,
+    get_voices_by_gender,
+    is_multi_voice_mode,
+    mark_voice_tip_seen,
+    resolve_voice_for_text,
+    save_sample_file_id,
+    set_user_default_gender,
+    set_user_default_voice,
+    voice_display_name,
+)
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -145,6 +163,10 @@ last_success_info: str = "هنوز پاسخ موفقی ثبت نشده است."
 
 active_music_users: set[int] = set()
 tts_reply_cache: dict[tuple[int, int], str] = {}
+active_tts_users: set[int] = set()
+voice_origin_cache: dict[tuple[int, int], dict] = {}
+tts_audio_file_cache: dict[tuple[int, int, str], str] = {}
+user_sample_msg_cache: dict[int, tuple[int, int]] = {}
 _broadcast_running: bool = False
 _draft_http: httpx.AsyncClient | None = None
 
@@ -234,7 +256,7 @@ def _get_draft_http() -> httpx.AsyncClient:
 async def send_message_draft(chat_id: int, draft_id: int, text: str) -> bool:
     if not TELEGRAM_BOT_TOKEN or not text:
         return False
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessageDraft"
+    url = f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_BOT_TOKEN}/sendMessageDraft"
     payload = {
         "chat_id": chat_id,
         "draft_id": draft_id,
@@ -695,7 +717,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "• 🔎 <b>جستجو و ارسال عکس واقعی:</b> عکس هر محصول، برند یا مدلی رو بخوای از گوگل برات پیدا می‌کنم و می‌فرستم.\n"
         "• 🎤 <b>درک ویس:</b> ویس بفرست تا بفهمم و جواب بدم (حتی با ریپلای ویس روی عکس!).\n"
         "• 🎨 <b>ساخت و ادیت عکس:</b> بگو چی طراحی کنم یا روی عکست ریپلای کن و تغییرش رو بگو.\n"
-        "• 🔊 <b>تولید ویس فارسی:</b> بنویس «این متنو برام بخون» یا دکمه زیر پیام‌ها رو بزن.\n"
+        "• 🔊 <b>تولید ویس فارسی:</b> بنویس «این متنو برام بخون» یا دکمه زیر پیام‌ها رو بزن (انتخاب گوینده: /setvoice).\n"
         f"• 🎵 <b>ساخت موزیک:</b> سبک و فضای آهنگ مورد نظرت رو بگو (سهمیه روزانه: {DAILY_MUSIC_LIMIT} آهنگ).\n\n"
         "برای شروع گفت‌وگوی تازه از /reset استفاده کن."
     )
@@ -761,6 +783,7 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     img_search_status = get_image_search_status()
     users_total = await get_users_count()
     storage_status = get_storage_status()
+    voices_mode = "چندصدایی (تب‌بندی خودکار)" if is_multi_voice_mode() else "۲ صدایی ساده"
 
     all_errs = list(last_errors[-6:])
     if tts_err:
@@ -776,6 +799,7 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"• BlazeAPI Failover: {blaze_status}\n"
         f"• Google Image Search: {html.escape(img_search_status)}\n"
         f"• Fish Audio TTS: {html.escape(tts_status)}\n"
+        f"• کاتالوگ گوینده‌ها (/setvoice): <b>{len(VOICE_CATALOG)}</b> گوینده ({voices_mode})\n"
         f"• HuggingFace Music: {html.escape(hf_status)}\n\n"
         f"<b>دیتابیس و کاربران:</b>\n"
         f"• وضعیت حافظه: {html.escape(storage_status)}\n"
@@ -1025,75 +1049,575 @@ async def _voice_recording_indicator(
         pass
 
 
-async def tts_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+def _build_setvoice_view(prefs: dict, active_tab: str | None = None) -> tuple[str, InlineKeyboardMarkup]:
+    """ساخت هوشمند متن و دکمه‌های منوی /setvoice (خودتطبیق برای ۲ صدا و چند صدا)"""
+    active = get_active_voice(prefs)
+    multi = is_multi_voice_mode()
+    rows: list[list[InlineKeyboardButton]] = []
+
+    if not multi:
+        text = (
+            "🎙 <b>انتخاب گوینده پیش‌فرض ویس‌ها</b>\n"
+            f"گوینده فعال شما: <b>{html.escape(active['name'])} ({gender_label(active['gender'])})</b>\n\n"
+            "با زدن روی نام گوینده، صدای پیش‌فرض شما تغییر می‌کند.\n"
+            "برای شنیدن تست صدا قبل از انتخاب، دکمه «🎧 نمونه» را بزنید."
+        )
+        for v in VOICE_CATALOG:
+            mark = " ✅" if v["key"] == active["key"] else ""
+            label = f"{gender_emoji(v['gender'])} {v['name']} · {gender_label(v['gender'])}{mark}"
+            rows.append([
+                InlineKeyboardButton("🎧 نمونه", callback_data=f"sv:smp:{v['key']}"),
+                InlineKeyboardButton(label, callback_data=f"sv:pick:{v['key']}"),
+            ])
+    else:
+        tab = active_tab if active_tab in ("female", "male") else prefs["default_gender"]
+        f_voice = get_voice_by_key(prefs["female_voice"])
+        m_voice = get_voice_by_key(prefs["male_voice"])
+        f_count = len(get_voices_by_gender("female"))
+        m_count = len(get_voices_by_gender("male"))
+
+        text = (
+            "🎙 <b>انتخاب گوینده پیش‌فرض ویس‌ها</b>\n"
+            f"• حالت فعال فعلی: <b>{gender_label(active['gender'])} ({html.escape(active['name'])})</b>\n"
+            f"• جایگاه خانم: <b>{html.escape(f_voice['name']) if f_voice else '—'}</b> | "
+            f"جایگاه آقا: <b>{html.escape(m_voice['name']) if m_voice else '—'}</b>\n\n"
+            "ابتدا جنسیت پیش‌فرض یا تب مورد نظر را انتخاب کن و برای تست هر صدا روی «🎧 نمونه» بزن."
+        )
+
+        f_def_mark = " ✅" if prefs["default_gender"] == "female" else ""
+        m_def_mark = " ✅" if prefs["default_gender"] == "male" else ""
+        rows.append([
+            InlineKeyboardButton(f"👨 پیش‌فرض: آقا{m_def_mark}", callback_data="sv:gen:m"),
+            InlineKeyboardButton(f"👩 پیش‌فرض: خانم{f_def_mark}", callback_data="sv:gen:f"),
+        ])
+
+        f_tab_lbl = f"👩 لیست خانم‌ها ({f_count}) ▾" if tab == "female" else f"👩 لیست خانم‌ها ({f_count})"
+        m_tab_lbl = f"👨 لیست آقایان ({m_count}) ▾" if tab == "male" else f"👨 لیست آقایان ({m_count})"
+        rows.append([
+            InlineKeyboardButton(m_tab_lbl, callback_data="sv:tab:m"),
+            InlineKeyboardButton(f_tab_lbl, callback_data="sv:tab:f"),
+        ])
+
+        selected_slot_key = prefs["female_voice"] if tab == "female" else prefs["male_voice"]
+        for v in get_voices_by_gender(tab):
+            mark = " ✅" if v["key"] == selected_slot_key else ""
+            label = f"{gender_emoji(v['gender'])} {voice_display_name(v)}{mark}"
+            rows.append([
+                InlineKeyboardButton("🎧 نمونه", callback_data=f"sv:smp:{v['key']}"),
+                InlineKeyboardButton(label, callback_data=f"sv:pick:{v['key']}"),
+            ])
+
+    rows.append([InlineKeyboardButton("✖️ بستن", callback_data="sv:close")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def _build_voice_msg_markup(
+    prefs: dict, current_voice: dict, is_override: bool = False
+) -> InlineKeyboardMarkup | None:
+    """ساخت دکمه‌های هوشمند زیر هر ویس ارسالی در چت"""
+    rows: list[list[InlineKeyboardButton]] = []
+    multi = is_multi_voice_mode()
+
+    if is_override:
+        pin_btn = InlineKeyboardButton(
+            f"📌 ثبت «{current_voice['name']}» به‌عنوان پیش‌فرض",
+            callback_data=f"vc:def:{current_voice['key']}",
+        )
+        if multi:
+            rows.append([
+                InlineKeyboardButton("🎭 لیست صداها", callback_data=f"vc:list:{current_voice['gender']}"),
+                pin_btn,
+            ])
+        else:
+            rows.append([pin_btn])
+    else:
+        opp = get_opposite_gender_voice(prefs, current_voice["gender"])
+        quick_btn = (
+            InlineKeyboardButton(
+                f"{gender_emoji(opp['gender'])} شنیدن با صدای {gender_label(opp['gender'])} ({opp['name']})",
+                callback_data=f"vc:gen:{opp['key']}",
+            )
+            if opp
+            else None
+        )
+        if quick_btn:
+            rows.append([quick_btn])
+        if multi:
+            rows.append([
+                InlineKeyboardButton(
+                    "🎭 انتخاب از لیست صداها",
+                    callback_data=f"vc:list:{current_voice['gender']}",
+                )
+            ])
+
+    return InlineKeyboardMarkup(rows) if rows else None
+
+
+def _build_inline_voice_picker(
+    tab: str, current_key: str, voice_msg_id: int
+) -> InlineKeyboardMarkup:
+    """منوی انتخاب دستی از لیست صداها (درجا زیر خود ویس باز می‌شود)"""
+    rows: list[list[InlineKeyboardButton]] = []
+    f_count = len(get_voices_by_gender("female"))
+    m_count = len(get_voices_by_gender("male"))
+    f_lbl = f"👩 خانم‌ها ({f_count}) ▾" if tab == "female" else f"👩 خانم‌ها ({f_count})"
+    m_lbl = f"👨 آقایان ({m_count}) ▾" if tab == "male" else f"👨 آقایان ({m_count})"
+    rows.append([
+        InlineKeyboardButton(m_lbl, callback_data="vc:list:male"),
+        InlineKeyboardButton(f_lbl, callback_data="vc:list:female"),
+    ])
+    for v in get_voices_by_gender(tab):
+        mark = " ✅" if v["key"] == current_key else ""
+        rows.append([
+            InlineKeyboardButton("🎧 نمونه", callback_data=f"vc:smp:{v['key']}:{voice_msg_id}"),
+            InlineKeyboardButton(
+                f"{gender_emoji(v['gender'])} {voice_display_name(v)}{mark}",
+                callback_data=f"vc:use:{v['key']}",
+            ),
+        ])
+    rows.append([InlineKeyboardButton("↩️ بازگشت", callback_data=f"vc:back:{current_key}")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def _send_voice_sample(
+    bot,
+    chat_id: int,
+    user_id: int,
+    voice: dict,
+    quick_btn: InlineKeyboardButton,
+) -> None:
+    """ارسال ویس نمونه با کش Redis + حذف خودکار نمونه قبلی برای خلوت ماندن چت"""
+    prev = user_sample_msg_cache.pop(user_id, None)
+    if prev:
+        try:
+            await bot.delete_message(chat_id=prev[0], message_id=prev[1])
+        except TelegramError:
+            pass
+
+    caption = f"🎧 <b>نمونه صدای {html.escape(voice['name'])}</b> ({gender_label(voice['gender'])})"
+    markup = InlineKeyboardMarkup([[quick_btn]])
+
+    cached_fid = await get_sample_file_id(voice)
+    if cached_fid:
+        sent = await _tg_retry(
+            lambda: bot.send_voice(
+                chat_id=chat_id,
+                voice=cached_fid,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                reply_markup=markup,
+            )
+        )
+        user_sample_msg_cache[user_id] = (chat_id, sent.message_id)
+        return
+
+    _fire_and_forget(bot.send_chat_action(chat_id=chat_id, action=ChatAction.RECORD_VOICE))
+    ogg_bytes, _ = await generate_persian_voice(
+        voice["sample_text"],
+        gender=voice["gender"],
+        voice_id=voice.get("reference_id", ""),
+    )
+    sent = await _tg_retry(
+        lambda: bot.send_voice(
+            chat_id=chat_id,
+            voice=io.BytesIO(ogg_bytes),
+            caption=caption,
+            parse_mode=ParseMode.HTML,
+            reply_markup=markup,
+            write_timeout=60,
+            read_timeout=60,
+        )
+    )
+    user_sample_msg_cache[user_id] = (chat_id, sent.message_id)
+    if sent.voice and sent.voice.file_id:
+        _fire_and_forget(save_sample_file_id(voice, sent.voice.file_id))
+
+
+async def _send_tts_voice_reply(
+    bot,
+    chat_id: int,
+    user_id: int,
+    reply_to_id: int,
+    source_msg_id: int,
+    text: str,
+    voice: dict,
+    prefs: dict,
+    is_private: bool,
+    is_override: bool = False,
+) -> Message:
+    """تولید یا ارسال از کش + نمایش وضعیت Recording Voice و حباب درخشنده + کپشن و دکمه‌های هوشمند"""
     global last_success_info
+    cache_key = (chat_id, source_msg_id, voice["key"])
+    cached_fid = tts_audio_file_cache.get(cache_key)
+
+    role_tag = "پیش‌فرض" if not is_override else (voice.get("style") or gender_label(voice["gender"]))
+    caption = f"🎙 <b>گوینده:</b> {html.escape(voice['name'])} ({html.escape(role_tag)})"
+    if is_override:
+        caption += "\n💡 برای تغییر دائمی گوینده، دکمه زیر را بزن یا دستور /setvoice را باز کن."
+        _fire_and_forget(mark_voice_tip_seen(user_id))
+
+    markup = _build_voice_msg_markup(prefs, voice, is_override=is_override)
+
+    if cached_fid:
+        sent = await _tg_retry(
+            lambda: bot.send_voice(
+                chat_id=chat_id,
+                voice=cached_fid,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                reply_markup=markup,
+                reply_to_message_id=reply_to_id,
+            ),
+            retries=3,
+        )
+    else:
+        stop_event = asyncio.Event()
+        draft_stop_event = asyncio.Event()
+        indicator_task = asyncio.create_task(
+            _voice_recording_indicator(bot, chat_id, stop_event, draft_stop_event, is_private=is_private)
+        )
+        try:
+            ogg_bytes, engine = await generate_persian_voice(
+                text, gender=voice["gender"], voice_id=voice.get("reference_id", "")
+            )
+            last_success_info = f"TTS ({engine} | {voice['name']})"
+            draft_stop_event.set()
+            sent = await _tg_retry(
+                lambda: bot.send_voice(
+                    chat_id=chat_id,
+                    voice=io.BytesIO(ogg_bytes),
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
+                    reply_to_message_id=reply_to_id,
+                    write_timeout=60,
+                    read_timeout=60,
+                ),
+                retries=3,
+            )
+            if sent.voice and sent.voice.file_id:
+                if len(tts_audio_file_cache) > 300:
+                    tts_audio_file_cache.clear()
+                tts_audio_file_cache[cache_key] = sent.voice.file_id
+        finally:
+            draft_stop_event.set()
+            stop_event.set()
+            indicator_task.cancel()
+            try:
+                await indicator_task
+            except asyncio.CancelledError:
+                pass
+
+    if len(voice_origin_cache) > 300:
+        voice_origin_cache.clear()
+    voice_origin_cache[(chat_id, sent.message_id)] = {
+        "text": text,
+        "source_msg_id": source_msg_id,
+        "voice_key": voice["key"],
+    }
+    return sent
+
+
+async def setvoice_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    if not msg:
+        return
+    user_id = update.effective_user.id
+    _fire_and_forget(register_user(user_id))
+    prefs = await get_user_voice_prefs(user_id)
+    text, markup = _build_setvoice_view(prefs)
+    await _tg_retry(
+        lambda: msg.reply_text(
+            text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=markup,
+            reply_to_message_id=msg.message_id,
+        )
+    )
+
+
+async def setvoice_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
+    user_id = update.effective_user.id
+    chat_id = query.message.chat_id
+    parts = (query.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+
+    if action == "close":
+        prefs = await get_user_voice_prefs(user_id)
+        active = get_active_voice(prefs)
+        try:
+            await query.answer(f"گوینده فعال شما: {active['name']} ✅")
+        except TelegramError:
+            pass
+        await _safe_delete(query.message)
+        prev = user_sample_msg_cache.pop(user_id, None)
+        if prev:
+            try:
+                await context.bot.delete_message(chat_id=prev[0], message_id=prev[1])
+            except TelegramError:
+                pass
+        return
+
+    if action == "tab" and len(parts) > 2:
+        tab = "female" if parts[2] == "f" else "male"
+        prefs = await get_user_voice_prefs(user_id)
+        text, markup = _build_setvoice_view(prefs, active_tab=tab)
+        try:
+            await query.answer()
+            await query.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        except TelegramError:
+            pass
+        return
+
+    if action == "gen" and len(parts) > 2:
+        gender = "female" if parts[2] == "f" else "male"
+        prefs, active = await set_user_default_gender(user_id, gender)
+        text, markup = _build_setvoice_view(prefs, active_tab=gender)
+        try:
+            await query.answer(f"پیش‌فرض روی {gender_label(gender)} ({active['name']}) ثبت شد ✅")
+            await query.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        except TelegramError:
+            pass
+        return
+
+    if action == "pick" and len(parts) > 2:
+        prefs, voice = await set_user_default_voice(user_id, parts[2])
+        text, markup = _build_setvoice_view(prefs, active_tab=voice["gender"])
+        try:
+            await query.answer(f"گوینده پیش‌فرض روی «{voice['name']}» ثبت شد ✅")
+            await query.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        except TelegramError:
+            pass
+        return
+
+    if action == "pick_s" and len(parts) > 2:
+        _, voice = await set_user_default_voice(user_id, parts[2])
+        try:
+            await query.answer(f"گوینده پیش‌فرض روی «{voice['name']}» ثبت شد ✅")
+            await query.message.edit_reply_markup(
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ به‌عنوان پیش‌فرض انتخاب شد", callback_data="sv:noop")]])
+            )
+        except TelegramError:
+            pass
+        return
+
+    if action == "smp" and len(parts) > 2:
+        voice = get_voice_by_key(parts[2])
+        if not voice:
+            await query.answer("گوینده مورد نظر یافت نشد.", show_alert=True)
+            return
+        try:
+            await query.answer(f"🎧 در حال ارسال نمونه صدای {voice['name']}...")
+            await _send_voice_sample(
+                context.bot,
+                chat_id,
+                user_id,
+                voice,
+                quick_btn=InlineKeyboardButton(
+                    f"✅ انتخاب «{voice['name']}» به‌عنوان پیش‌فرض",
+                    callback_data=f"sv:pick_s:{voice['key']}",
+                ),
+            )
+        except Exception as exc:
+            logger.error("خطا در ارسال نمونه صدا: %s", exc)
+            try:
+                await context.bot.send_message(chat_id=chat_id, text="ارسال نمونه صدا با خطا مواجه شد؛ دوباره امتحان کن.")
+            except TelegramError:
+                pass
+        return
+
+    try:
+        await query.answer()
+    except TelegramError:
+        pass
+
+
+async def tts_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    user_id = update.effective_user.id
+    _fire_and_forget(register_user(user_id))
+
+    if user_id in active_tts_users:
+        try:
+            await query.answer("⏳ یک ویس برای شما در حال ضبط است؛ چند لحظه صبر کن.", show_alert=True)
+        except TelegramError:
+            pass
+        return
+
+    key = (query.message.chat_id, query.message.message_id)
+    text = tts_reply_cache.get(key) or (query.message.text or "")
+    if not text.strip():
+        try:
+            await query.answer("متن این پیام برای تبدیل به صدا در دسترس نیست.", show_alert=True)
+        except TelegramError:
+            pass
+        return
+
     try:
         await query.answer("🎙 در حال ضبط صدا...")
     except TelegramError:
         pass
 
-    if update.effective_user:
-        _fire_and_forget(register_user(update.effective_user.id))
-
-    key = (query.message.chat_id, query.message.message_id)
-    text = tts_reply_cache.get(key) or (query.message.text or "")
-    if not text.strip():
-        return
-
-    stop_event = asyncio.Event()
-    draft_stop_event = asyncio.Event()
-    is_private = query.message.chat.type == "private"
-    indicator_task = asyncio.create_task(
-        _voice_recording_indicator(
-            context.bot,
-            query.message.chat_id,
-            stop_event,
-            draft_stop_event,
-            is_private=is_private,
-        )
-    )
-
+    active_tts_users.add(user_id)
     try:
-        ogg_bytes, engine = await generate_persian_voice(text, gender="female")
-        last_success_info = f"TTS Button ({engine})"
-        draft_stop_event.set()
-        await _tg_retry(
-            lambda: query.message.reply_voice(
-                voice=io.BytesIO(ogg_bytes),
-                reply_to_message_id=query.message.message_id,
-                write_timeout=60,
-                read_timeout=60,
-            ),
-            retries=3,
+        prefs = await get_user_voice_prefs(user_id)
+        voice = get_active_voice(prefs)
+        await _send_tts_voice_reply(
+            context.bot,
+            chat_id=query.message.chat_id,
+            user_id=user_id,
+            reply_to_id=query.message.message_id,
+            source_msg_id=query.message.message_id,
+            text=text,
+            voice=voice,
+            prefs=prefs,
+            is_private=(query.message.chat.type == "private"),
+            is_override=False,
         )
     except Exception as exc:
         logger.error("خطا در دکمه ویس: %s", exc)
-        is_admin = bool(
-            ADMIN_USER_ID
-            and update.effective_user
-            and update.effective_user.id == ADMIN_USER_ID
-        )
+        is_admin = bool(ADMIN_USER_ID and user_id == ADMIN_USER_ID)
         err_reply = (
             f"⚠️ خطای ویس:\n{str(exc)[:220]}"
             if is_admin
             else "تولید ویس با خطا مواجه شد؛ لطفاً دوباره امتحان کن."
         )
         try:
-            await query.message.reply_text(
-                err_reply,
-                reply_to_message_id=query.message.message_id,
-            )
+            await query.message.reply_text(err_reply, reply_to_message_id=query.message.message_id)
         except TelegramError:
             pass
     finally:
-        draft_stop_event.set()
-        stop_event.set()
-        indicator_task.cancel()
+        active_tts_users.discard(user_id)
+
+
+async def voice_action_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """مدیریت دکمه‌های زیر ویس‌های ارسالی در چت (تغییر سریع جنسیت، لیست صداها، نمونه و ثبت پیش‌فرض)"""
+    query = update.callback_query
+    user_id = update.effective_user.id
+    chat_id = query.message.chat_id
+    msg_id = query.message.message_id
+    parts = (query.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+
+    if action == "def" and len(parts) > 2:
+        _, voice = await set_user_default_voice(user_id, parts[2])
         try:
-            await indicator_task
-        except asyncio.CancelledError:
+            await query.answer(f"گوینده «{voice['name']}» به‌عنوان پیش‌فرض ثبت شد ✅")
+            await query.message.edit_reply_markup(
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(f"✅ {voice['name']} به‌عنوان پیش‌فرض ثبت شد", callback_data="sv:noop")]])
+            )
+        except TelegramError:
             pass
+        return
+
+    if action == "list" and len(parts) > 2:
+        tab = parts[2] if parts[2] in ("female", "male") else "female"
+        origin = voice_origin_cache.get((chat_id, msg_id), {})
+        current_key = origin.get("voice_key", "")
+        markup = _build_inline_voice_picker(tab, current_key, voice_msg_id=msg_id)
+        try:
+            await query.answer()
+            await query.message.edit_reply_markup(reply_markup=markup)
+        except TelegramError:
+            pass
+        return
+
+    if action == "back" and len(parts) > 2:
+        prefs = await get_user_voice_prefs(user_id)
+        current_voice = get_voice_by_key(parts[2]) or get_active_voice(prefs)
+        active = get_active_voice(prefs)
+        markup = _build_voice_msg_markup(prefs, current_voice, is_override=(current_voice["key"] != active["key"]))
+        try:
+            await query.answer()
+            await query.message.edit_reply_markup(reply_markup=markup)
+        except TelegramError:
+            pass
+        return
+
+    if action == "smp" and len(parts) > 3:
+        voice = get_voice_by_key(parts[2])
+        origin_voice_msg_id = parts[3]
+        if not voice:
+            await query.answer("گوینده یافت نشد.", show_alert=True)
+            return
+        try:
+            await query.answer(f"🎧 در حال ارسال نمونه صدای {voice['name']}...")
+            await _send_voice_sample(
+                context.bot,
+                chat_id,
+                user_id,
+                voice,
+                quick_btn=InlineKeyboardButton(
+                    f"🎙 خواندن پیام با صدای {voice['name']}",
+                    callback_data=f"vc:use_s:{voice['key']}:{origin_voice_msg_id}",
+                ),
+            )
+        except Exception as exc:
+            logger.error("خطا در نمونه صدا: %s", exc)
+        return
+
+    if action in ("gen", "use", "use_s") and len(parts) > 2:
+        if user_id in active_tts_users:
+            try:
+                await query.answer("⏳ یک ویس دیگر در حال ضبط است؛ چند لحظه صبر کن.", show_alert=True)
+            except TelegramError:
+                pass
+            return
+
+        target_voice = get_voice_by_key(parts[2])
+        origin_msg_id = int(parts[3]) if (action == "use_s" and len(parts) > 3 and parts[3].isdigit()) else msg_id
+        origin = voice_origin_cache.get((chat_id, origin_msg_id))
+
+        if not target_voice or not origin:
+            try:
+                await query.answer("این پیام قدیمی شده است؛ لطفاً دوباره دکمه ویس زیر متن اصلی را بزن.", show_alert=True)
+            except TelegramError:
+                pass
+            return
+
+        try:
+            await query.answer(f"🎙 در حال ضبط با صدای {target_voice['name']}...")
+        except TelegramError:
+            pass
+
+        # بستن لیست بازشده روی ویس قبلی برای خلوت ماندن چت
+        if action == "use":
+            try:
+                prefs_tmp = await get_user_voice_prefs(user_id)
+                orig_v = get_voice_by_key(origin.get("voice_key", "")) or get_active_voice(prefs_tmp)
+                active_tmp = get_active_voice(prefs_tmp)
+                restored = _build_voice_msg_markup(
+                    prefs_tmp, orig_v, is_override=(orig_v["key"] != active_tmp["key"])
+                )
+                await query.message.edit_reply_markup(reply_markup=restored)
+            except TelegramError:
+                pass
+
+        active_tts_users.add(user_id)
+        try:
+            prefs = await get_user_voice_prefs(user_id)
+            active = get_active_voice(prefs)
+            await _send_tts_voice_reply(
+                context.bot,
+                chat_id=chat_id,
+                user_id=user_id,
+                reply_to_id=origin["source_msg_id"],
+                source_msg_id=origin["source_msg_id"],
+                text=origin["text"],
+                voice=target_voice,
+                prefs=prefs,
+                is_private=(query.message.chat.type == "private"),
+                is_override=(target_voice["key"] != active["key"]),
+            )
+        except Exception as exc:
+            logger.error("خطا در تغییر گوینده ویس: %s", exc)
+            try:
+                await context.bot.send_message(chat_id=chat_id, text="تولید ویس با گوینده جدید ناموفق بود؛ دوباره امتحان کن.")
+            except TelegramError:
+                pass
+        finally:
+            active_tts_users.discard(user_id)
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1233,7 +1757,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 if lbl and lbl not in unique_labels:
                     unique_labels.append(lbl)
 
-            # کپشن کوتاه، تمیز و حرفه‌ای (بدون چاپ کلیدواژه‌های جستجو)
             if len(unique_labels) == 1:
                 album_caption = f"🖼 <b>{html.escape(unique_labels[0])}</b>\n\n🤖 {BOT_USERNAME}"
             else:
@@ -1341,8 +1864,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 raise
             return
 
-        # --- مسیر C: تولید ویس فارسی ---
+        # --- مسیر C: تولید ویس فارسی (اولویت ۳ مرحله‌ای + کاتالوگ گوینده‌ها) ---
         if intent == "tts":
+            if user_id in active_tts_users:
+                await _ensure_status("⏳ یک ویس برای شما در حال ضبط است؛ لطفاً چند لحظه صبر کنید.")
+                return
+
             if replied_text and (not payload or len(current_text) <= 35):
                 tts_text = replied_text
             else:
@@ -1354,41 +1881,25 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             elif not is_private:
                 await _ensure_status("🎙 در حال ضبط صدا...")
 
-            stop_event = asyncio.Event()
-            draft_stop_event = asyncio.Event()
-            indicator_task = asyncio.create_task(
-                _voice_recording_indicator(
-                    context.bot,
-                    chat_id,
-                    stop_event,
-                    draft_stop_event,
-                    is_private=is_private,
-                )
-            )
+            active_tts_users.add(user_id)
             try:
-                ogg_bytes, engine = await generate_persian_voice(
-                    tts_text, gender=route["voice_gender"]
-                )
-                last_success_info = f"TTS ({engine})"
-                draft_stop_event.set()
-                await _tg_retry(
-                    lambda: msg.reply_voice(
-                        voice=io.BytesIO(ogg_bytes),
-                        reply_to_message_id=msg.message_id,
-                        write_timeout=60,
-                        read_timeout=60,
-                    ),
-                    retries=3,
+                prefs = await get_user_voice_prefs(user_id)
+                chosen_voice, is_override = resolve_voice_for_text(current_text, prefs)
+                await _send_tts_voice_reply(
+                    context.bot,
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    reply_to_id=msg.message_id,
+                    source_msg_id=msg.message_id,
+                    text=tts_text,
+                    voice=chosen_voice,
+                    prefs=prefs,
+                    is_private=is_private,
+                    is_override=is_override,
                 )
                 await _safe_delete(status_message)
             finally:
-                draft_stop_event.set()
-                stop_event.set()
-                indicator_task.cancel()
-                try:
-                    await indicator_task
-                except asyncio.CancelledError:
-                    pass
+                active_tts_users.discard(user_id)
             return
 
         # --- مسیر D: تولید موزیک ---
@@ -1559,7 +2070,10 @@ def main() -> None:
     app.add_handler(CommandHandler("reset", reset_command))
     app.add_handler(CommandHandler("debug", debug_command))
     app.add_handler(CommandHandler(["broadcast", "brodcast"], broadcast_command))
+    app.add_handler(CommandHandler(["setvoice", "speaker", "setvc"], setvoice_command))
     app.add_handler(CallbackQueryHandler(tts_callback_handler, pattern="^tts_this$"))
+    app.add_handler(CallbackQueryHandler(setvoice_callback_handler, pattern="^sv:"))
+    app.add_handler(CallbackQueryHandler(voice_action_callback_handler, pattern="^vc:"))
 
     supported_filters = (
         (
