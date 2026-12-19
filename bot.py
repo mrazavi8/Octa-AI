@@ -56,6 +56,14 @@ from services.audio import (
 from services.image_search import get_image_search_status, search_and_download_images
 from services.media import edit_image, generate_image
 from services.music import generate_music, get_music_pool_status
+from services.music_search import (
+    detect_music_search_request,
+    fetch_track_options,
+    find_and_prepare_music,
+    get_last_music_search_error,
+    get_music_search_status,
+    save_cached_music_entry,
+)
 from services.router import route_intent
 from services.storage import (
     check_and_increment_quota,
@@ -169,10 +177,12 @@ last_errors: list[str] = []
 last_success_info: str = "هنوز پاسخ موفقی ثبت نشده است."
 
 active_music_users: set[int] = set()
+active_music_search_users: set[int] = set()
+music_search_pick_cache: dict[str, dict] = {}
 tts_reply_cache: dict[tuple[int, int], str] = {}
 active_tts_users: set[int] = set()
 voice_origin_cache: dict[tuple[int, int], dict] = {}
-tts_audio_file_cache: dict[tuple[int, int, str], str] = {}
+tts_audio_file_cache: dict[tuple[int, int, str, str], str] = {}
 user_sample_msg_cache: dict[int, tuple[int, int]] = {}
 admin_input_states: dict[int, dict] = {}
 _broadcast_running: bool = False
@@ -728,10 +738,11 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "کارهایی که می‌تونی همین الان از من بخوای:\n"
         "• 💬 <b>گفت‌وگو و تحلیل تصویر:</b> هر سؤال متنی، پیام فورواردی یا عکسی بفرست.\n"
         "• 🔎 <b>جستجو و ارسال عکس واقعی:</b> عکس هر محصول، برند یا مدلی رو بخوای از گوگل برات پیدا می‌کنم و می‌فرستم.\n"
+        "• 🎧 <b>جستجو و ارسال موزیک:</b> اسم هر آهنگ و خواننده‌ای رو بگو تا فایل کاملش رو برات بفرستم.\n"
         "• 🎤 <b>درک ویس:</b> ویس بفرست تا بفهمم و جواب بدم (حتی با ریپلای ویس روی عکس!).\n"
         "• 🎨 <b>ساخت و ادیت عکس:</b> بگو چی طراحی کنم یا روی عکست ریپلای کن و تغییرش رو بگو.\n"
         "• 🔊 <b>تولید ویس فارسی:</b> بنویس «این متنو برام بخون» یا دکمه زیر پیام‌ها رو بزن (انتخاب گوینده: /setvoice).\n"
-        f"• 🎵 <b>ساخت موزیک:</b> سبک و فضای آهنگ مورد نظرت رو بگو (سهمیه روزانه: {DAILY_MUSIC_LIMIT} آهنگ).\n\n"
+        f"• 🎵 <b>ساخت موزیک اختصاصی:</b> سبک و فضای آهنگ مورد نظرت رو بگو (سهمیه روزانه: {DAILY_MUSIC_LIMIT} آهنگ).\n\n"
         "برای شروع گفت‌وگوی تازه از /reset استفاده کن."
     )
     await _tg_retry(
@@ -789,6 +800,8 @@ async def _build_debug_html() -> str:
     tts_status = get_tts_pool_status()
     tts_err = get_last_tts_error()
     img_search_status = get_image_search_status()
+    music_search_status = get_music_search_status()
+    music_search_err = get_last_music_search_error()
     users_total = await get_users_count()
     storage_status = get_storage_status()
     catalog = get_voice_catalog()
@@ -797,6 +810,8 @@ async def _build_debug_html() -> str:
     all_errs = list(last_errors[-6:])
     if tts_err:
         all_errs.append(f"Fish Audio TTS: {tts_err}")
+    if music_search_err:
+        all_errs.append(f"Music Search: {music_search_err}")
     errors_text = "\n".join(f"• {e}" for e in all_errs) if all_errs else "خطایی ثبت نشده است."
 
     return (
@@ -807,6 +822,7 @@ async def _build_debug_html() -> str:
         f"• Cloudflare Image/Edit: {cf_status}\n"
         f"• BlazeAPI Failover: {blaze_status}\n"
         f"• Google Image Search: {html.escape(img_search_status)}\n"
+        f"• Music Search/Download: {html.escape(music_search_status)}\n"
         f"• Fish Audio TTS: {html.escape(tts_status)}\n"
         f"• کاتالوگ گوینده‌ها (/setvoice): <b>{len(catalog)}</b> گوینده ({voices_mode})\n"
         f"• HuggingFace Music: {html.escape(hf_status)}\n\n"
@@ -1028,22 +1044,24 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         _broadcast_running = False
 
 
-async def _voice_recording_indicator(
+async def _live_action_indicator(
     bot,
     chat_id: int,
     stop_event: asyncio.Event,
     draft_stop_event: asyncio.Event,
     is_private: bool,
+    chat_action: str,
+    draft_label: str,
 ) -> None:
-    """تمدید مداوم Recording Voice تا زمان ارسال ویس + نمایش فیلد درخشنده در چت خصوصی"""
+    """تمدید مداوم اکشن هدر تلگرام + نمایش فیلد درخشنده تا زمان ارسال فایل"""
     draft_id: int | None = None
     if is_private:
         candidate_id = (int(time.time() * 1000) % 2_000_000_000) or 1
-        if await send_message_draft(chat_id, candidate_id, "🎙 در حال ضبط صدا..."):
+        if await send_message_draft(chat_id, candidate_id, f"{draft_label}..."):
             draft_id = candidate_id
 
     try:
-        await bot.send_chat_action(chat_id=chat_id, action=ChatAction.RECORD_VOICE)
+        await bot.send_chat_action(chat_id=chat_id, action=chat_action)
     except TelegramError:
         pass
 
@@ -1062,15 +1080,196 @@ async def _voice_recording_indicator(
             now = time.monotonic()
             if now - last_action >= 4.0:
                 try:
-                    await bot.send_chat_action(chat_id=chat_id, action=ChatAction.RECORD_VOICE)
+                    await bot.send_chat_action(chat_id=chat_id, action=chat_action)
                 except TelegramError:
                     pass
                 last_action = now
 
             if draft_id is not None and not draft_stop_event.is_set():
                 step = (step + 1) % 3
-                await send_message_draft(chat_id, draft_id, f"🎙 در حال ضبط صدا{dots[step]}")
+                await send_message_draft(chat_id, draft_id, f"{draft_label}{dots[step]}")
     except asyncio.CancelledError:
+        pass
+
+
+async def _voice_recording_indicator(
+    bot,
+    chat_id: int,
+    stop_event: asyncio.Event,
+    draft_stop_event: asyncio.Event,
+    is_private: bool,
+) -> None:
+    await _live_action_indicator(
+        bot,
+        chat_id,
+        stop_event,
+        draft_stop_event,
+        is_private=is_private,
+        chat_action=ChatAction.RECORD_VOICE,
+        draft_label="🎙 در حال ضبط صدا",
+    )
+
+
+# ==============================================================================
+# بخش ۰: ارسال موزیک واقعی (جستجو + کش Redis + تگ‌گذاری اختصاصی @AIOctabot)
+# ==============================================================================
+async def _deliver_found_music(
+    bot,
+    chat_id: int,
+    user_id: int,
+    reply_to_id: int | None,
+    req: dict,
+    is_private: bool,
+    status_message: Message | None = None,
+) -> dict:
+    global last_success_info
+    stop_event = asyncio.Event()
+    draft_stop_event = asyncio.Event()
+    indicator_task = asyncio.create_task(
+        _live_action_indicator(
+            bot,
+            chat_id,
+            stop_event,
+            draft_stop_event,
+            is_private=is_private,
+            chat_action=ChatAction.UPLOAD_DOCUMENT,
+            draft_label="🎧 در حال جستجو و آماده‌سازی موزیک",
+        )
+    )
+    try:
+        res = await find_and_prepare_music(req)
+        title_en = res["title_en"]
+        title_disp = res.get("title_display") or title_en
+        artist_disp = res.get("artist_display") or ""
+        header_line = f"{title_disp} — {artist_disp}" if artist_disp else title_disp
+        caption = f"🎵 <b>{html.escape(header_line)}</b>\n🤖 {BOT_USERNAME}"
+
+        safe_fname = re.sub(r"[^\w\s\-.()]+", "", title_en).strip() or "Music"
+        filename = f"{safe_fname} - {BOT_USERNAME}.mp3"
+
+        draft_stop_event.set()
+        if res.get("cached_file_id"):
+            sent = await _tg_retry(
+                lambda: bot.send_audio(
+                    chat_id=chat_id,
+                    audio=res["cached_file_id"],
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_to_message_id=reply_to_id,
+                ),
+                retries=3,
+            )
+        else:
+            sent = await _tg_retry(
+                lambda: bot.send_audio(
+                    chat_id=chat_id,
+                    audio=io.BytesIO(res["mp3_bytes"]),
+                    filename=filename,
+                    title=title_en,
+                    performer=BOT_USERNAME,
+                    duration=res.get("duration") or None,
+                    thumbnail=io.BytesIO(res["thumb_bytes"]) if res.get("thumb_bytes") else None,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_to_message_id=reply_to_id,
+                    write_timeout=120,
+                    read_timeout=60,
+                ),
+                retries=3,
+            )
+            if sent.audio and sent.audio.file_id:
+                _fire_and_forget(
+                    save_cached_music_entry(
+                        res.get("artist_en", ""),
+                        title_en,
+                        {
+                            "file_id": sent.audio.file_id,
+                            "title_en": title_en,
+                            "title_display": title_disp,
+                            "artist_display": artist_disp,
+                            "duration": res.get("duration"),
+                        },
+                    )
+                )
+
+        last_success_info = f"Music Search ({res['engine']} | {title_en})"
+        await _safe_delete(status_message)
+        return res
+    finally:
+        draft_stop_event.set()
+        stop_event.set()
+        indicator_task.cancel()
+        try:
+            await indicator_task
+        except asyncio.CancelledError:
+            pass
+
+
+async def music_search_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    user_id = update.effective_user.id
+    chat_id = query.message.chat_id
+    parts = (query.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+
+    if action == "close":
+        try:
+            await query.answer("بسته شد.")
+        except TelegramError:
+            pass
+        await _safe_delete(query.message)
+        return
+
+    if action == "pick" and len(parts) > 2:
+        token = parts[2]
+        item = music_search_pick_cache.get(token)
+        if not item:
+            try:
+                await query.answer("این لیست منقضی شده است؛ لطفاً دوباره درخواست بده.", show_alert=True)
+            except TelegramError:
+                pass
+            return
+
+        if user_id in active_music_search_users:
+            try:
+                await query.answer("⏳ یک موزیک دیگر برای شما در حال آماده‌سازی است؛ چند لحظه صبر کن.", show_alert=True)
+            except TelegramError:
+                pass
+            return
+
+        try:
+            await query.answer(f"🎧 در حال دانلود «{item['song_title_en']}»...")
+        except TelegramError:
+            pass
+
+        active_music_search_users.add(user_id)
+        try:
+            await _deliver_found_music(
+                context.bot,
+                chat_id=chat_id,
+                user_id=user_id,
+                reply_to_id=item.get("orig_msg_id"),
+                req=item,
+                is_private=(query.message.chat.type == "private"),
+            )
+            await _safe_delete(query.message)
+        except Exception as exc:
+            logger.error("خطا در دانلود موزیک انتخابی: %s", exc)
+            try:
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=f"⚠️ {str(exc)[:220]}",
+                    reply_to_message_id=item.get("orig_msg_id"),
+                )
+            except TelegramError:
+                pass
+        finally:
+            active_music_search_users.discard(user_id)
+        return
+
+    try:
+        await query.answer()
+    except TelegramError:
         pass
 
 
@@ -1330,7 +1529,6 @@ async def _send_tts_voice_reply(
         "voice_key": voice["key"],
     }
 
-    # ارسال همیشگی پیام راهنما به صورت جداگانه بلافاصله بعد از ویس (هنگام تغییر گوینده)
     if is_override:
         tip_text = (
             f"💡 این ویس با صدای <b>{html.escape(voice['name'])}</b> ساخته شد.\n"
@@ -2319,7 +2517,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         ):
             identity_reply = (
                 f"من **مدل هوش مصنوعی اختصاصی ساخته شده توسط {BRAND_NAME}** هستم. ✨\n\n"
-                "می‌تونم در پاسخ به سؤالات، تحلیل تصاویر، جستجو و ارسال عکس‌های واقعی، تولید و ویرایش عکس، تولید ویس فارسی و ساخت موزیک اختصاصی کمکت کنم. "
+                "می‌تونم در پاسخ به سؤالات، تحلیل تصاویر، جستجو و ارسال عکس و موزیک واقعی، تولید و ویرایش عکس، تولید ویس فارسی و ساخت موزیک اختصاصی کمکت کنم. "
                 "چطور می‌تونم امروز همراهت باشم؟"
             )
             history.append({"role": "user", "content": current_text})
@@ -2335,6 +2533,73 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             has_reply=bool(replied),
             is_forwarded=is_forwarded,
         )
+
+        # --- مسیر ویژه: جستجو و ارسال موزیک واقعی (بدون تداخل با ساخت موزیک AI) ---
+        if not is_fast_chat and not img_bytes_list and current_text:
+            music_input = (
+                f"{replied_text}\n{current_text}".strip()
+                if (replied_text and len(current_text) <= 40)
+                else current_text
+            )
+            music_req = await detect_music_search_request(music_input, list(history))
+            if music_req:
+                if user_id in active_music_search_users:
+                    await _ensure_status("⏳ یک موزیک برای شما در حال جستجو و ارسال است؛ چند لحظه صبر کنید.")
+                    return
+
+                # اگر درخواست مبهم بود (مثلاً فقط نام خواننده بدون نام آهنگ)، لیست انتخاب نشان بده
+                if music_req.get("is_ambiguous"):
+                    options = await fetch_track_options(music_req, limit=5)
+                    if options:
+                        if len(music_search_pick_cache) > 200:
+                            music_search_pick_cache.clear()
+                        rows = []
+                        base_ts = int(time.time() * 1000) % 1_000_000
+                        for idx, opt in enumerate(options):
+                            tok = f"{user_id % 10000}_{base_ts}_{idx}"
+                            music_search_pick_cache[tok] = {**opt, "orig_msg_id": msg.message_id}
+                            lbl = f"🎵 {opt['song_title_en']}"
+                            if opt.get("artist_en"):
+                                lbl = f"🎵 {opt['song_title_en']} — {opt['artist_en']}"
+                            rows.append([InlineKeyboardButton(lbl[:60], callback_data=f"ms:pick:{tok}")])
+                        rows.append([InlineKeyboardButton("✖️ بستن", callback_data="ms:close")])
+                        await _safe_delete(status_message)
+                        await _tg_retry(
+                            lambda: msg.reply_text(
+                                "🎧 <b>کدوم آهنگ رو برات بفرستم؟</b>\nیکی از گزینه‌های زیر را انتخاب کن:",
+                                parse_mode=ParseMode.HTML,
+                                reply_markup=InlineKeyboardMarkup(rows),
+                                reply_to_message_id=msg.message_id,
+                            )
+                        )
+                        return
+
+                if is_private and status_message is not None:
+                    await _safe_delete(status_message)
+                    status_message = None
+                elif not is_private:
+                    await _ensure_status("🎧 در حال جستجو و آماده‌سازی موزیک...")
+
+                active_music_search_users.add(user_id)
+                try:
+                    res = await _deliver_found_music(
+                        context.bot,
+                        chat_id=chat_id,
+                        user_id=user_id,
+                        reply_to_id=msg.message_id,
+                        req=music_req,
+                        is_private=is_private,
+                        status_message=status_message,
+                    )
+                    history.append({"role": "user", "content": current_text})
+                    history.append({
+                        "role": "assistant",
+                        "content": f"[فایل موزیک ارسال شد: {res['title_en']} ({res.get('artist_display') or res.get('artist_en', '')})]",
+                    })
+                    _fire_and_forget(save_user_history(user_id, list(history)))
+                finally:
+                    active_music_search_users.discard(user_id)
+                return
 
         if is_fast_chat:
             intent = "chat"
@@ -2526,7 +2791,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 active_tts_users.discard(user_id)
             return
 
-        # --- مسیر D: تولید موزیک ---
+        # --- مسیر D: تولید موزیک اختصاصی با هوش مصنوعی ---
         if intent == "music":
             if user_id in active_music_users:
                 await _ensure_status(
@@ -2701,6 +2966,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(setvoice_callback_handler, pattern="^sv:"))
     app.add_handler(CallbackQueryHandler(voice_action_callback_handler, pattern="^vc:"))
     app.add_handler(CallbackQueryHandler(admin_callback_handler, pattern="^adm:"))
+    app.add_handler(CallbackQueryHandler(music_search_callback_handler, pattern="^ms:"))
 
     supported_filters = (
         (
