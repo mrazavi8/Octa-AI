@@ -172,7 +172,9 @@ def _pick_voice_id(gender: str) -> str:
     return FISH_VOICE_FEMALE or FISH_VOICE_MALE
 
 
-async def _fish_audio_tts(api_key: str, text: str, gender: str) -> bytes:
+async def _fish_audio_tts(
+    api_key: str, text: str, gender: str, voice_id: str = ""
+) -> bytes:
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -184,10 +186,9 @@ async def _fish_audio_tts(api_key: str, text: str, gender: str) -> bytes:
         "mp3_bitrate": 128,
         "latency": "normal",
     }
-    voice_id = _pick_voice_id(gender)
-    if voice_id:
-        payload["reference_id"] = voice_id
-
+    resolved_voice_id = (voice_id or "").strip() or _pick_voice_id(gender)
+    if resolved_voice_id:
+        payload["reference_id"] = resolved_voice_id
     resp = await _get_fish_http().post(
         FISH_TTS_URL,
         headers=headers,
