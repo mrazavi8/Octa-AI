@@ -106,7 +106,7 @@ def _set_catalog_memory(voices: list[dict], default_gender: str | None = None) -
 
     if default_gender in ("female", "male"):
         _global_default_gender = default_gender
-        if not any(v["gender"] == _global_default_gender for v in _catalog):
+    if not any(v["gender"] == _global_default_gender for v in _catalog):
         _global_default_gender = _catalog[0]["gender"]
 
 def _build_env_catalog() -> list[dict]:
