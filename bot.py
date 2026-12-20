@@ -58,6 +58,7 @@ from services.media import edit_image, generate_image
 from services.music import generate_music, get_music_pool_status
 from services.music_recognize import (
     ensure_music_detect_settings_loaded,
+    extract_social_media_url,
     get_last_music_recognize_error,
     get_music_recognize_status,
     is_bg_music_detect_enabled,
@@ -65,6 +66,7 @@ from services.music_recognize import (
     is_meaningless_transcription,
     recognize_music_from_lyrics,
     recognize_music_from_media_bytes,
+    recognize_music_from_social_url,
     toggle_bg_music_detect,
 )
 from services.music_search import (
@@ -157,13 +159,12 @@ NON_RETRY_STREAM_ERRORS = (
 
 BOT_USERNAME = "@AIOctabot"
 DRAFT_STREAM_INTERVAL = 0.25
-MODEL_COOLDOWN_SECONDS = 900      # 15 دقیقه استراحت برای مدل‌های تایم‌اوت یا شلوغ
-AUTH_COOLDOWN_SECONDS = 3600      # 1 ساعت استراحت برای خطای احراز هویت
+MODEL_COOLDOWN_SECONDS = 900
+AUTH_COOLDOWN_SECONDS = 3600
 ADMIN_SORT_PAGE_SIZE = 10
 MAX_VIDEO_RECOGNIZE_BYTES = 20 * 1024 * 1024
-MIN_BG_MUSIC_VOICE_SEC = 4        # حداقل طول ویس (ثانیه) برای اسکن بی‌صدای موزیک پس‌زمینه
+MIN_BG_MUSIC_VOICE_SEC = 4
 
-# اولویت مسیر تخصصی (سؤالات اصلی) و مسیر سریع (احوالپرسی و تشکر)
 CHAT_PROVIDER_ORDER = os.getenv("CHAT_PROVIDER_ORDER", "tooken,groq,gemini").strip().strip('"').strip("'")
 FAST_CHAT_PROVIDER_ORDER = os.getenv("FAST_CHAT_PROVIDER_ORDER", "groq,gemini,tooken").strip().strip('"').strip("'")
 
@@ -436,7 +437,6 @@ async def safe_edit_or_send(
     update: Update,
     add_tts_button: bool = False,
 ) -> tuple[Message | None, bool]:
-    """ارسال یا ویرایش امن پاسخ + بازگرداندن آخرین پیام ارسالی و وضعیت نمایش دکمه ویس"""
     text = (raw_text or "").strip() or "پاسخ معتبری دریافت نشد؛ لطفاً دوباره ارسال کنید."
     chunks = split_text_smart(text, max_len=3600)
     sent_msg = message
@@ -531,7 +531,6 @@ def get_audio_source(msg: Message | None):
 
 
 def get_video_source(msg: Message | None):
-    """استخراج ویدیو یا ویدیومسیج دایره‌ای (برای تشخیص موزیک در درخواست صریح)"""
     if not msg:
         return None, None, False
     if msg.video:
@@ -798,7 +797,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "کارهایی که می‌تونی همین الان از من بخوای:\n"
         "• 💬 <b>گفت‌وگو و تحلیل تصویر:</b> هر سؤال متنی، پیام فورواردی یا عکسی بفرست.\n"
         "• 🔎 <b>جستجو و ارسال عکس واقعی:</b> عکس هر محصول، برند یا مدلی رو بخوای از گوگل برات پیدا می‌کنم و می‌فرستم.\n"
-        "• 🎧 <b>جستجو و تشخیص موزیک:</b> اسم آهنگ رو بگو یا تیکه‌ای از آهنگ/ویدیو رو بفرست تا موزیک کاملش رو برات بفرستم.\n"
+        "• 🎧 <b>جستجو و تشخیص موزیک:</b> اسم آهنگ رو بگو یا تیکه‌ای از آهنگ، ویدیو یا لینک ریلز بفرست تا موزیک کاملش رو برات بفرستم.\n"
         "• 🎤 <b>درک ویس:</b> ویس بفرست تا بفهمم و جواب بدم (حتی با ریپلای ویس روی عکس!).\n"
         "• 🎨 <b>ساخت و ادیت عکس:</b> بگو چی طراحی کنم یا روی عکست ریپلای کن و تغییرش رو بگو.\n"
         "• 🔊 <b>تولید ویس فارسی:</b> بنویس «این متنو برام بخون» یا دکمه زیر پیام‌ها رو بزن (انتخاب گوینده: /setvoice).\n"
@@ -888,7 +887,7 @@ async def _build_debug_html() -> str:
         f"• BlazeAPI Failover: {blaze_status}\n"
         f"• Google Image Search: {html.escape(img_search_status)}\n"
         f"• Music Search/Download: {html.escape(music_search_status)}\n"
-        f"• Voice/Video Music ID: {html.escape(music_rec_status)}\n"
+        f"• Voice/Video/Link Music ID: {html.escape(music_rec_status)}\n"
         f"• Fish Audio TTS: {html.escape(tts_status)}\n"
         f"• کاتالوگ گوینده‌ها (/setvoice): <b>{vis_count}</b> فعال از {len(catalog)} ({voices_mode})\n"
         f"• HuggingFace Music: {html.escape(hf_status)}\n\n"
@@ -920,7 +919,6 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 def _extract_broadcast_text_and_entities(msg: Message) -> tuple[str, list[MessageEntity]]:
-    """استخراج متن و حفظ کامل فرمت‌های تلگرام (بولد، ایتالیک، لینک، اسپویلر...) با محاسبه دقیق UTF-16"""
     raw_text = msg.text or ""
     m = re.match(r"^/\S+\s*", raw_text)
     if not m:
@@ -1119,7 +1117,6 @@ async def _live_action_indicator(
     chat_action: str,
     draft_label: str,
 ) -> None:
-    """تمدید مداوم اکشن هدر تلگرام + نمایش فیلد درخشنده تا زمان ارسال فایل"""
     draft_id: int | None = None
     if is_private:
         candidate_id = (int(time.time() * 1000) % 2_000_000_000) or 1
@@ -1177,7 +1174,7 @@ async def _voice_recording_indicator(
 
 
 # ==============================================================================
-# بخش ۰: ارسال موزیک واقعی + تشخیص موزیک پس‌زمینه (حالت کافه)
+# بخش 0: ارسال موزیک واقعی + تشخیص موزیک پس‌زمینه (حالت کافه)
 # ==============================================================================
 async def _deliver_found_music(
     bot,
@@ -1280,7 +1277,7 @@ async def _attach_bg_music_button(
     bg_task: asyncio.Task,
     has_tts_btn: bool,
 ) -> None:
-    """حالت کافه: افزودن بی‌صدا و ظریف دکمه «موزیک پس‌زمینه» زیر پاسخ متنی پس از اتمام اسکن Shazam"""
+    """حالت کافه: افزودن بی‌صدا و ظریف دکمه «موزیک پس‌زمینه» زیر پاسخ متنی"""
     if not sent_msg:
         return
     try:
@@ -1366,7 +1363,6 @@ async def music_search_callback_handler(update: Update, context: ContextTypes.DE
                 req=item,
                 is_private=(query.message.chat.type == "private"),
             )
-            # اگر دکمه زیر پاسخ متنی (حالت کافه) بوده، پیام اصلی را پاک نکن
             if not item.get("keep_msg"):
                 await _safe_delete(query.message)
         except Exception as exc:
@@ -1390,7 +1386,7 @@ async def music_search_callback_handler(update: Update, context: ContextTypes.DE
 
 
 # ==============================================================================
-# بخش ۱: منوی دو مرحله‌ای انتخاب گوینده (/setvoice) + صفحه‌بندی هوشمند با اعداد لاتین
+# بخش 1: منوی دو مرحله‌ای انتخاب گوینده (/setvoice) + صفحه‌بندی هوشمند با اعداد لاتین
 # ==============================================================================
 def _build_rtl_pagination_row(
     pages: list[list[dict]],
@@ -1399,7 +1395,6 @@ def _build_rtl_pagination_row(
     prev_cb: str,
     noop_cb: str,
 ) -> list[InlineKeyboardButton] | None:
-    """نوار صفحه‌بندی راست‌به‌چپ (RTL) با ارقام لاتین یکدست"""
     total_pages = len(pages)
     if total_pages <= 1:
         return None
@@ -1423,7 +1418,6 @@ def _build_rtl_pagination_row(
 
 
 def _build_setvoice_home_view(prefs: dict) -> tuple[str, InlineKeyboardMarkup]:
-    """مرحله 1 منوی /setvoice: صفحه ورود فوق‌خلوت بدون خطای دید ستونی"""
     active = get_active_voice(prefs)
     rows: list[list[InlineKeyboardButton]] = []
 
@@ -1491,7 +1485,6 @@ def _build_setvoice_list_view(
     tab: str,
     page: int | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """مرحله 2 منوی /setvoice: لیست صفحه‌بندی‌شده اختصاصی یک جنسیت (بدون تب بالای اسامی)"""
     if not is_multi_voice_mode():
         return _build_setvoice_home_view(prefs)
 
@@ -1572,7 +1565,6 @@ def _build_setvoice_list_view(
 def _build_voice_msg_markup(
     prefs: dict, current_voice: dict
 ) -> InlineKeyboardMarkup | None:
-    """دکمه‌های هوشمند زیر ویس چت (تغییر سریع جنسیت + میان‌بر صداهای اخیر کاربر + لیست صفحه‌بندی‌شده)"""
     rows: list[list[InlineKeyboardButton]] = []
     opp = get_opposite_gender_voice(prefs, current_voice["gender"])
     if opp:
@@ -1609,7 +1601,6 @@ def _build_inline_voice_picker(
     voice_msg_id: int,
     page: int | None = None,
 ) -> InlineKeyboardMarkup:
-    """منوی انتخاب دستی از لیست صداها زیر ویس چت (بدون تب بالای اسامی برای حذف خطای دید)"""
     rows: list[list[InlineKeyboardButton]] = []
     f_list = get_ordered_visible_voices("female")
     m_list = get_ordered_visible_voices("male")
@@ -1669,7 +1660,6 @@ async def _send_voice_sample(
     nav_mode: str | None = None,
     origin_voice_msg_id: str | int | None = None,
 ) -> None:
-    """ارسال ویس نمونه با کش Redis + حذف خودکار نمونه قبلی + پخش زنجیره‌ای نمونه بعدی/قبلی"""
     prev = user_sample_msg_cache.pop(user_id, None)
     if prev:
         try:
@@ -1760,7 +1750,6 @@ async def _send_tts_voice_reply(
     is_private: bool,
     is_override: bool = False,
 ) -> Message:
-    """ارسال ویس با کپشن تمیز (گوینده + آیدی ربات) و ارسال جداگانه پیام راهنما پس از تغییر صدا"""
     global last_success_info
     cache_key = (chat_id, source_msg_id, voice["key"], voice.get("reference_id", ""))
     cached_fid = tts_audio_file_cache.get(cache_key)
@@ -2064,7 +2053,6 @@ async def tts_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 async def voice_action_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """مدیریت دکمه‌های زیر ویس‌های ارسالی و پیام راهنما"""
     await ensure_voices_loaded()
     query = update.callback_query
     user_id = update.effective_user.id
@@ -2193,7 +2181,7 @@ async def voice_action_callback_handler(update: Update, context: ContextTypes.DE
 
 
 # ==============================================================================
-# بخش ۲: پنل مدیریتی ربات (/admin) — گوینده‌ها، مرتب‌سازی، موزیک پس‌زمینه و بکاپ
+# بخش 2: پنل مدیریتی ربات (/admin)
 # ==============================================================================
 async def _render_admin_home() -> tuple[str, InlineKeyboardMarkup]:
     await asyncio.gather(ensure_voices_loaded(), ensure_music_detect_settings_loaded())
@@ -2311,7 +2299,6 @@ async def _render_admin_sort_view(
     page: int = 0,
     selected_key: str | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """صفحه مرتب‌سازی زنده: ⬆️/⬇️ + 🔝 انتقال به نفر اول + انتخاب و جایگذاری مستقیم"""
     await ensure_voices_loaded()
     if tab not in ("female", "male"):
         tab = "female"
@@ -3232,7 +3219,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     chat_id = update.effective_chat.id
     is_private = update.effective_chat.type == "private"
 
-    # دریافت ورودی متنی یا فایل بکاپ مدیر در پنل /admin
     if _is_admin(user_id) and user_id in admin_input_states:
         await _handle_admin_input(update, context)
         return
@@ -3273,7 +3259,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     current_text = raw_caption_or_text
     is_forwarded = getattr(msg, "forward_origin", None) is not None
 
-    # نادیده گرفتن ویدیوهای عادی بدون درخواست صریح موزیک‌یاب تا پهنای باند هدر نرود
     if video_obj and not is_explicit_voice_music_find_request(raw_caption_or_text):
         return
 
@@ -3305,7 +3290,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
         if is_private and status_message is not None:
             await _safe_delete(status_message)
-        else:
+        elif not is_private:
             await _ensure_status("🎧 در حال شناسایی و آماده‌سازی موزیک...")
 
         active_music_search_users.add(user_id)
@@ -3370,13 +3355,93 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         finally:
             active_music_search_users.discard(user_id)
 
+    async def _run_social_link_music_find(social_url: str, history: deque) -> None:
+        if user_id in active_music_search_users:
+            await _ensure_status("⏳ یک موزیک دیگر برای شما در حال جستجو و ارسال است؛ چند لحظه صبر کنید.")
+            return
+
+        if is_private and status_message is not None:
+            await _safe_delete(status_message)
+        elif not is_private:
+            await _ensure_status("🎧 در حال بررسی لینک و شناسایی موزیک...")
+
+        active_music_search_users.add(user_id)
+        try:
+            stop_ev = asyncio.Event()
+            draft_ev = asyncio.Event()
+            rec_ind = asyncio.create_task(
+                _live_action_indicator(
+                    context.bot,
+                    chat_id,
+                    stop_ev,
+                    draft_ev,
+                    is_private=is_private,
+                    chat_action=ChatAction.RECORD_VOICE,
+                    draft_label="🎧 در حال بررسی لینک و شناسایی آهنگ",
+                )
+            )
+            found_req = None
+            status_code = "not_recognized"
+            try:
+                found_req, status_code = await recognize_music_from_social_url(social_url)
+            finally:
+                draft_ev.set()
+                stop_ev.set()
+                rec_ind.cancel()
+                try:
+                    await rec_ind
+                except asyncio.CancelledError:
+                    pass
+
+            if not found_req:
+                await _safe_delete(status_message)
+                if status_code == "access_blocked":
+                    err_msg = (
+                        "نتونستم ویدیوی این لینک رو مستقیم باز کنم (احتمالاً پیج خصوصی بوده یا محدودیت دسترسی داشته) 🎧\n"
+                        "خود ویدیو رو همین‌جا بفرست یا 5 تا 10 ثانیه از صداش ویس بگیر تا موزیک کاملش رو برات پیدا کنم."
+                    )
+                else:
+                    err_msg = (
+                        "ویدیوی این لینک بررسی شد ولی نتونستم آهنگش رو با اطمینان تشخیص بدم 🎧\n"
+                        "اگر چند کلمه از شعرش رو بنویسی، می‌تونم پیداش کنم."
+                    )
+                await msg.reply_text(err_msg, reply_to_message_id=msg.message_id)
+                return
+
+            res = await _deliver_found_music(
+                context.bot,
+                chat_id=chat_id,
+                user_id=user_id,
+                reply_to_id=msg.message_id,
+                req=found_req,
+                is_private=is_private,
+                status_message=status_message,
+            )
+            history.append({"role": "user", "content": current_text or f"[تشخیص موزیک از لینک: {social_url}]"})
+            history.append({
+                "role": "assistant",
+                "content": f"[فایل موزیک از لینک شناسایی و ارسال شد: {res['title_en']} ({res.get('artist_display') or res.get('artist_en', '')})]",
+            })
+            _fire_and_forget(save_user_history(user_id, list(history)))
+        finally:
+            active_music_search_users.discard(user_id)
+
     try:
         explicit_media_find = is_explicit_voice_music_find_request(raw_caption_or_text)
+        social_url = extract_social_media_url(raw_caption_or_text) or (
+            extract_social_media_url(replied_text) if replied_text else None
+        )
         raw_audio: bytes | None = None
         audio_ext = ".ogg"
         audio_dur = int(getattr(audio_obj, "duration", 0) or 0) if audio_obj else 0
 
-        # مسیر 1-الف: درخواست صریح روی ویدیو یا ریپلای روی ویدیو/ویس قبلی
+        # مسیر 1-الف: درخواست صریح روی لینک شبکه اجتماعی (ریلز اینستاگرام، تیک‌تاک، شورتس، ایکس)
+        if explicit_media_find and social_url and not audio_obj and not video_obj:
+            history = await load_user_history(user_id)
+            await _run_social_link_music_find(social_url, history)
+            return
+
+        # مسیر 1-ب: درخواست صریح روی ویدیو یا ریپلای روی ویدیو/ویس قبلی
         if explicit_media_find and (video_obj or rep_video_obj or (rep_audio_obj and not audio_obj)):
             history = await load_user_history(user_id)
             if video_obj:
@@ -3418,7 +3483,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             raw_audio = await download_tg_bytes(audio_obj)
             audio_ext = os.path.splitext(audio_fname or "voice.ogg")[1].lower() or ".ogg"
 
-            # مسیر 1-ب: ویس همراه با کپشن صریح موزیک‌یاب (مثل «این چه آهنگیه؟»)
             if explicit_media_find:
                 history = await load_user_history(user_id)
                 spoken = ""
@@ -3429,7 +3493,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 await _run_explicit_media_music_find(raw_audio, audio_ext, audio_dur, spoken, history)
                 return
 
-            # مسیر 2 (حالت کافه): شروع اسکن سبک و غیرمسدودکننده Shazam در پس‌زمینه (فقط اگر در /admin روشن باشد)
             if is_bg_music_detect_enabled() and audio_dur >= MIN_BG_MUSIC_VOICE_SEC:
                 bg_shazam_task = asyncio.create_task(
                     recognize_music_from_media_bytes(
@@ -3447,7 +3510,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             except Exception as stt_exc:
                 logger.warning("STT failed on audio message: %s", stt_exc)
 
-            # مسیر 1-ج: اگر داخل خود ویس صراحتاً خواست آهنگ را پیدا کنیم یا ویس بدون کلام (موزیک خالص/سوت) بود
+            if is_explicit_voice_music_find_request(transcribed) and social_url:
+                if bg_shazam_task:
+                    bg_shazam_task.cancel()
+                    bg_shazam_task = None
+                history = await load_user_history(user_id)
+                current_text = transcribed
+                await _run_social_link_music_find(social_url, history)
+                return
+
             if is_explicit_voice_music_find_request(transcribed) or (
                 not raw_caption_or_text and is_meaningless_transcription(transcribed)
             ):
@@ -3476,7 +3547,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         ):
             identity_reply = (
                 f"من **مدل هوش مصنوعی اختصاصی ساخته شده توسط {BRAND_NAME}** هستم. ✨\n\n"
-                "می‌تونم در پاسخ به سؤالات، تحلیل تصاویر، جستجو و ارسال عکس و موزیک واقعی، تشخیص موزیک با ویس، تولید و ویرایش عکس، تولید ویس فارسی و ساخت موزیک اختصاصی کمکت کنم. "
+                "می‌تونم در پاسخ به سؤالات، تحلیل تصاویر، جستجو و ارسال عکس و موزیک واقعی، تشخیص موزیک با ویس و لینک ریلز، تولید و ویرایش عکس، تولید ویس فارسی و ساخت موزیک اختصاصی کمکت کنم. "
                 "چطور می‌تونم امروز همراهت باشم؟"
             )
             history.append({"role": "user", "content": current_text})
@@ -3718,7 +3789,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 raise
             return
 
-        # --- مسیر C: تولید ویس فارسی (اولویت 3 مرحله‌ای + کاتالوگ گوینده‌ها) ---
+        # --- مسیر C: تولید ویس فارسی ---
         if intent == "tts":
             await ensure_voices_loaded()
             if user_id in active_tts_users:
@@ -3904,7 +3975,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
         sent_msg, has_tts = await safe_edit_or_send(status_message, reply, update, add_tts_button=True)
 
-        # حالت کافه: افزودن دکمه ظریف موزیک پس‌زمینه زیر پاسخ بدون ایجاد تأخیر در چت
         if bg_shazam_task and sent_msg:
             _fire_and_forget(
                 _attach_bg_music_button(
