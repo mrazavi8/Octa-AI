@@ -75,6 +75,7 @@ _STRONG_DOWNLOAD_ACTION_RE = re.compile(
     r"(?:دانلود|بفرست(?:ی|ید)?|پخش\s*کن|گوش\s*بدم|download|play)",
     re.IGNORECASE,
 )
+_EXPLICIT_DOWNLOAD_WORD_RE = re.compile(r"(?:دانلود|download)", re.IGNORECASE)
 _NON_MUSIC_MEDIA_RE = re.compile(
     r"(?:عکس|تصویر|ویدیو|ویدئو|فیلم|کلیپ|استیکر|گیف|ویس|صدا|فایل|پاورپوینت|اکسل|ورد|"
     r"پی\s*دی\s*اف|pdf|zip|rar|apk|برنامه|اپلیکیشن|نرم\s*افزار|بازی|فونت|کتاب|جزوه|مقاله|"
@@ -193,8 +194,11 @@ def _is_clean_english(text: str) -> bool:
 
 def _transliterate_fa_to_en(text: str) -> str:
     out = []
-    for ch in (text or "").strip():
-        if ch in _FA_TO_LATIN_MAP:
+    src = (text or "").strip()
+    for idx, ch in enumerate(src):
+        if ch == "و" and (idx == 0 or src[idx - 1].isspace()):
+            out.append("v")
+        elif ch in _FA_TO_LATIN_MAP:
             out.append(_FA_TO_LATIN_MAP[ch])
         elif ch.isascii() and (ch.isalnum() or ch in " -'&()"):
             out.append(ch)
@@ -249,8 +253,71 @@ async def save_cached_music_entry(artist_en: str, title_en: str, entry: dict) ->
 
 
 # ==============================================================================
-# ۲. تشخیص هوشمند درخواست دانلود آهنگ واقعی (تفکیک دقیق از ساخت موزیک AI)
+# ۲. تشخیص هوشمند درخواست دانلود آهنگ واقعی + سپر قطعی ضد سقوط به AI Music
 # ==============================================================================
+def is_explicit_music_download_intent(text: str) -> bool:
+    """
+    تشخیص قطعی پیام‌هایی مثل «دانلود آهنگ وابستگی» یا «دانلود موزیک ...»
+    که هرگز نباید به مسیر ساخت موزیک هوش مصنوعی بروند.
+    """
+    norm = (text or "").replace("ي", "ی").replace("ك", "ک").strip()
+    if not norm or len(norm) > 160:
+        return False
+    if _AI_CREATE_RE.search(norm) or _LYRICS_OR_INFO_RE.search(norm) or _NON_MUSIC_MEDIA_RE.search(norm):
+        return False
+    return bool(_EXPLICIT_DOWNLOAD_WORD_RE.search(norm) and _MUSIC_TRIGGER_RE.search(norm))
+
+
+def build_fallback_music_request(user_text: str) -> dict | None:
+    """پارسر قطعی برای مواقعی که LLM خطا دهد یا درخواست واضح دانلود آهنگ را رد کند"""
+    norm = (user_text or "").replace("ي", "ی").replace("ك", "ک").strip()
+    cleaned = re.sub(
+        r"(?:دانلود|بفرست(?:ی|ید)?|پخش\s*کن|برام|برای\s*من|لطف[ااً]?|آهنگ|اهنگ|موزیک|موسیقی|ترانه|ترک|جدید|کامل|با\s*کیفیت|mp3|download|send|song|music|track)",
+        " ",
+        norm,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\b(?:رو|را|یک|یه)\b", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -–—:،.؟?!")
+    if not cleaned or len(cleaned) < 2:
+        return None
+
+    is_remix = bool(re.search(r"(?:ریمیکس|remix)", norm, re.IGNORECASE))
+    is_persian = bool(_PERSIAN_CHAR_RE.search(cleaned))
+
+    song_part = cleaned
+    artist_part = ""
+    split_m = re.search(r"\s+(?:از|by)\s+", cleaned, flags=re.IGNORECASE)
+    if split_m:
+        left = cleaned[:split_m.start()].strip()
+        right = cleaned[split_m.end():].strip()
+        if left and right:
+            song_part = left
+            artist_part = right
+        elif right:
+            song_part = ""
+            artist_part = right
+
+    song_fa = song_part if is_persian else ""
+    artist_fa = artist_part if is_persian else ""
+    song_en = clean_english_title(song_part, song_fa) if song_part else ""
+    artist_en = clean_english_title(artist_part, artist_fa) if artist_part else ""
+    is_ambiguous = (not artist_en and not artist_fa) or (not song_en and not song_fa)
+    query_fa = f"دانلود آهنگ {song_fa} {artist_fa}".strip() if is_persian else ""
+
+    return {
+        "is_ambiguous": is_ambiguous,
+        "is_persian": is_persian,
+        "is_remix": is_remix,
+        "song_title_en": song_en,
+        "artist_en": artist_en,
+        "song_title_fa": song_fa,
+        "artist_fa": artist_fa,
+        "query_fa": query_fa,
+        "raw_query": user_text.strip(),
+    }
+
+
 def _might_be_music_search(text: str) -> bool:
     norm = (text or "").replace("ي", "ی").replace("ك", "ک").strip()
     if not norm or len(norm) > 220:
@@ -339,17 +406,17 @@ async def detect_music_search_request(
         '  "is_persian": true/false,\n'
         '  "is_remix": true/false,\n'
         '  "song_title_en": "official English or Finglish song title in Title Case (ASCII only, no Persian chars)",\n'
-        '  "artist_en": "official English or Finglish artist name in Title Case (ASCII only)",\n'
+        '  "artist_en": "official English or Finglish artist name in Title Case (ASCII only, empty if user did NOT mention an artist)",\n'
         '  "song_title_fa": "Persian song title if Persian else empty",\n'
-        '  "artist_fa": "Persian artist name if Persian else empty",\n'
+        '  "artist_fa": "Persian artist name if user mentioned an artist else empty",\n'
         '  "query_fa": "best Persian search query like دانلود آهنگ عبور محسن یگانه if Persian else empty"\n'
         "}\n\n"
         "Rules:\n"
-        "- Set is_music_search=false if user wants AI to GENERATE/CREATE/COMPOSE a new song (e.g. یه آهنگ شاد برام بساز).\n"
-        "- Set is_music_search=false if user asks for lyrics, translation, story, chords, or info about a song.\n"
-        "- Set is_ambiguous=true ONLY when no specific song title is given (e.g. 'یه آهنگ از محسن یگانه بفرست' or 'یک موزیک غمگین از شادمهر').\n"
-        "- Set is_ambiguous=false when a specific track title is mentioned (even without artist, e.g. 'آهنگ بهت قول میدم رو بفرست').\n"
-        "- For Persian songs, ALWAYS provide accurate natural Finglish/English spelling for song_title_en and artist_en (e.g. عبور -> Oboor, محسن یگانه -> Mohsen Yeganeh).\n"
+        "- ALWAYS set is_music_search=true if user says 'دانلود آهنگ ...', 'دانلود موزیک ...', or 'آهنگ ... رو بفرست', EVEN IF no artist is mentioned and EVEN IF the song title is a single common word like 'وابستگی', 'سکوت', 'بارون', 'دلتنگی'.\n"
+        "- Set is_music_search=false ONLY if user explicitly wants AI to GENERATE/CREATE/COMPOSE a new song (e.g. یه آهنگ شاد برام بساز / با هوش مصنوعی آهنگ بساز), OR asks for lyrics/translation/info.\n"
+        "- Set is_ambiguous=true when EITHER the song title is missing (e.g. 'یه آهنگ از محسن یگانه بفرست') OR the artist name is NOT mentioned by the user (e.g. 'دانلود آهنگ وابستگی') so the bot can suggest matching real songs from different artists.\n"
+        "- Do NOT invent or guess an artist name if the user did not mention one; leave artist_en and artist_fa empty.\n"
+        "- For Persian songs, ALWAYS provide accurate natural Finglish/English spelling for song_title_en and artist_en (e.g. وابستگی -> Vabastegi, عبور -> Oboor, محسن یگانه -> Mohsen Yeganeh).\n"
         "- The user may omit the word 'music/song' and only write 'دانلود [title] از [artist]' (e.g. 'دانلود mockingbirds از eminem'); set is_music_search=true whenever it clearly refers to a real song, and false for apps, movies, books, or general files."
     )
 
@@ -359,6 +426,10 @@ async def detect_music_search_request(
 
     parsed = await _call_fast_json_llm(sys_prompt, user_payload)
     if not parsed or not parsed.get("is_music_search"):
+        # سپر قطعی: پیام‌های صریح «دانلود آهنگ ...» هرگز به مسیر ساخت AI سقوط نکنند
+        if is_explicit_music_download_intent(user_text):
+            logger.info("Music search fallback parser triggered for: %s", user_text[:80])
+            return build_fallback_music_request(user_text)
         return None
 
     song_fa = str(parsed.get("song_title_fa") or "").strip()
@@ -366,12 +437,19 @@ async def detect_music_search_request(
     song_en = clean_english_title(str(parsed.get("song_title_en") or ""), song_fa) if (parsed.get("song_title_en") or song_fa) else ""
     artist_en = clean_english_title(str(parsed.get("artist_en") or ""), artist_fa) if (parsed.get("artist_en") or artist_fa) else ""
     is_persian = bool(parsed.get("is_persian")) or bool(_PERSIAN_CHAR_RE.search(song_fa + artist_fa))
-    is_ambiguous = bool(parsed.get("is_ambiguous")) or (not song_en and not song_fa)
+
+    has_song = bool(song_en or song_fa)
+    has_artist = bool(artist_en or artist_fa)
+    # اگر خواننده مشخص نشده یا نام آهنگ مشخص نشده، حالت پیشنهاد گزینه‌های واقعی فعال شود
+    is_ambiguous = bool(parsed.get("is_ambiguous")) or (not has_song) or (not has_artist)
+
     query_fa = str(parsed.get("query_fa") or "").strip()
     if is_persian and not query_fa and (song_fa or artist_fa):
         query_fa = f"دانلود آهنگ {song_fa} {artist_fa}".strip()
 
     if not song_en and not artist_en and not query_fa:
+        if is_explicit_music_download_intent(user_text):
+            return build_fallback_music_request(user_text)
         return None
 
     return {
@@ -388,7 +466,7 @@ async def detect_music_search_request(
 
 
 # ==============================================================================
-# ۳. استعلام متادیتای رسمی + کاور (iTunes Search API و Deezer API)
+# ۳. استعلام متادیتای رسمی + کاور و پیشنهاد موزیک‌های واقعی (iTunes + Deezer + Serper)
 # ==============================================================================
 async def search_itunes_tracks(term: str, limit: int = 5) -> list[dict]:
     if not term.strip():
@@ -447,34 +525,162 @@ async def search_deezer_tracks(term: str, limit: int = 5) -> list[dict]:
         return []
 
 
-async def fetch_track_options(req: dict, limit: int = 5) -> list[dict]:
-    """برای درخواست‌های مبهم (مثلاً «یه آهنگ از محسن یگانه بفرست»): لیست ۵ آهنگ پیشنهادی"""
-    term = f"{req.get('artist_en', '')} {req.get('song_title_en', '')}".strip() or req.get("raw_query", "")
-    items = await search_itunes_tracks(term, limit=limit + 3)
-    if not items:
-        items = await search_deezer_tracks(term, limit=limit + 3)
+def _parse_persian_serper_option(page_title: str, page_url: str, req: dict) -> dict | None:
+    """استخراج نام خواننده و آهنگ از عنوان نتایج فارسی Serper برای پیشنهاد گزینه‌های واقعی"""
+    if any(b in page_url.lower() for b in _BLOCKED_SCRAPE_DOMAINS):
+        return None
+    raw_t = (page_title or "").replace("ي", "ی").replace("ك", "ک").strip()
+    if not raw_t:
+        return None
+    if any(bad in raw_t for bad in ("گلچین", "پلی لیست", "فول آلبوم", "بهترین آهنگ", "مجموعه آهنگ")):
+        return None
+    if not req.get("is_remix") and ("ریمیکس" in raw_t or "remix" in raw_t.lower()):
+        return None
 
-    seen: set[str] = set()
+    # جدا کردن نام سایت از انتهای تیتر
+    head = re.split(r"\s*[|–—•+]\s*|\s+-\s+", raw_t)[0].strip()
+    head = re.sub(
+        r"(?:دانلود\s*(?:آهنگ|اهنگ|موزیک|ترانه)\s*(?:جدید)?|آهنگ\s*جدید|موزیک\s*جدید|"
+        r"با\s*(?:دو\s*)?کیفیت.*$|با\s*لینک\s*مستقیم.*$|همراه\s*با\s*متن.*$|با\s*متن.*$|"
+        r"کیفیت\s*(?:320|128|عالی).*$|mp3|320|128|کامل)",
+        " ",
+        head,
+        flags=re.IGNORECASE,
+    )
+    head = re.sub(r"\s+", " ", head).strip(" -ـ:،.()[]«»")
+    if len(head) < 3:
+        return None
+
+    song_fa = (req.get("song_title_fa") or "").replace("ي", "ی").replace("ك", "ک").strip()
+    artist_fa = (req.get("artist_fa") or "").replace("ي", "ی").replace("ك", "ک").strip()
+
+    if song_fa and not artist_fa:
+        if song_fa not in head:
+            return None
+        rem = re.sub(re.escape(song_fa), " ", head, count=1)
+        rem = re.sub(r"\b(?:به\s*نام|بنام|از|آهنگ|اهنگ|موزیک|جدید)\b", " ", rem)
+        rem = re.sub(r"\s+", " ", rem).strip(" -ـ:،.()[]«»")
+        if not rem or len(rem) < 2 or len(rem) > 35 or len(rem.split()) > 4:
+            return None
+        found_song_fa = song_fa
+        found_artist_fa = rem
+    elif artist_fa and not song_fa:
+        if artist_fa not in head:
+            return None
+        rem = re.sub(re.escape(artist_fa), " ", head, count=1)
+        rem = re.sub(r"\b(?:به\s*نام|بنام|از|آهنگ|اهنگ|موزیک|جدید)\b", " ", rem)
+        rem = re.sub(r"\s+", " ", rem).strip(" -ـ:،.()[]«»")
+        if not rem or len(rem) < 2 or len(rem) > 35 or len(rem.split()) > 5:
+            return None
+        found_song_fa = rem
+        found_artist_fa = artist_fa
+    else:
+        return None
+
+    t_en = req.get("song_title_en") if (song_fa and req.get("song_title_en")) else clean_english_title("", found_song_fa)
+    a_en = req.get("artist_en") if (artist_fa and req.get("artist_en")) else clean_english_title("", found_artist_fa)
+    return {
+        "song_title_en": t_en,
+        "artist_en": a_en,
+        "song_title_fa": found_song_fa,
+        "artist_fa": found_artist_fa,
+        "is_persian": True,
+        "is_remix": bool(req.get("is_remix")),
+        "query_fa": f"دانلود آهنگ {found_song_fa} {found_artist_fa}".strip(),
+        "preferred_page_url": page_url,
+        "cover_url": "",
+    }
+
+
+async def fetch_track_options(req: dict, limit: int = 5) -> list[dict]:
+    """پیشنهاد تا ۵ موزیک واقعی برای درخواست‌های بدون خواننده یا بدون نام آهنگ"""
+    term_en = f"{req.get('artist_en', '')} {req.get('song_title_en', '')}".strip()
+    term_fa = f"{req.get('artist_fa', '')} {req.get('song_title_fa', '')}".strip()
+    is_persian = bool(req.get("is_persian"))
+
+    tasks = []
+    if term_en:
+        tasks.append(search_itunes_tracks(term_en, limit=limit + 4))
+    if term_fa and term_fa != term_en:
+        tasks.append(search_itunes_tracks(term_fa, limit=limit + 4))
+    if not tasks:
+        tasks.append(search_itunes_tracks(req.get("raw_query", ""), limit=limit + 4))
+
+    batches = await asyncio.gather(*tasks, return_exceptions=True)
+    items: list[dict] = []
+    for b in batches:
+        if isinstance(b, list):
+            items.extend(b)
+
+    if len(items) < limit:
+        dz_items = await search_deezer_tracks(term_en or term_fa or req.get("raw_query", ""), limit=limit + 3)
+        items.extend(dz_items)
+
+    seen_en: set[str] = set()
+    seen_fa: set[str] = set()
     options: list[dict] = []
+
+    target_song_en_toks = set(re.findall(r"[a-z0-9]+", (req.get("song_title_en") or "").lower()))
+    target_song_fa = (req.get("song_title_fa") or "").replace("ي", "ی").replace("ك", "ک").strip()
+
     for item in items:
-        t_en = clean_english_title(item["track_raw"])
-        a_en = clean_english_title(item["artist_raw"], req.get("artist_en", ""))
-        key = f"{a_en.lower()}::{t_en.lower()}"
-        if key in seen:
+        raw_track = item["track_raw"]
+        raw_artist = item["artist_raw"]
+        if not req.get("is_remix") and any(w in raw_track.lower() for w in ("remix", "karaoke", "instrumental", "slowed")):
             continue
-        seen.add(key)
+
+        t_en = clean_english_title(raw_track)
+        a_en = clean_english_title(raw_artist, req.get("artist_en", ""))
+        key_en = f"{a_en.lower()}::{t_en.lower()}"
+        if key_en in seen_en:
+            continue
+
+        # اگر کاربر فقط عنوان آهنگ داده، حداقل شباهتی با عنوان درخواستی داشته باشد
+        if target_song_en_toks and not req.get("artist_en") and not req.get("artist_fa"):
+            norm_tr_fa = raw_track.replace("ي", "ی").replace("ك", "ک")
+            matches_en = any(tok in t_en.lower() for tok in target_song_en_toks if len(tok) >= 3)
+            matches_fa = bool(target_song_fa and target_song_fa in norm_tr_fa)
+            if not (matches_en or matches_fa):
+                continue
+
+        seen_en.add(key_en)
+        t_fa = raw_track if _PERSIAN_CHAR_RE.search(raw_track) else (target_song_fa if is_persian else "")
+        a_fa = req.get("artist_fa") or (raw_artist if _PERSIAN_CHAR_RE.search(raw_artist) else "")
+        if t_fa and a_fa:
+            seen_fa.add(f"{a_fa}::{t_fa}")
+
         options.append({
             "song_title_en": t_en,
             "artist_en": a_en,
-            "song_title_fa": item["track_raw"] if _PERSIAN_CHAR_RE.search(item["track_raw"]) else "",
-            "artist_fa": req.get("artist_fa") or (item["artist_raw"] if _PERSIAN_CHAR_RE.search(item["artist_raw"]) else ""),
-            "is_persian": req.get("is_persian", False),
-            "is_remix": False,
-            "query_fa": f"دانلود آهنگ {item['track_raw']} {req.get('artist_fa') or item['artist_raw']}".strip(),
+            "song_title_fa": t_fa,
+            "artist_fa": a_fa,
+            "is_persian": is_persian,
+            "is_remix": bool(req.get("is_remix")),
+            "query_fa": f"دانلود آهنگ {t_fa or raw_track} {a_fa or raw_artist}".strip(),
             "cover_url": item.get("cover_url", ""),
         })
         if len(options) >= limit:
             break
+
+    # لایه تکمیلی Serper برای آهنگ‌های فارسی (پیدا کردن خوانندگان واقعی ثبت‌نشده در iTunes)
+    if is_persian and len(options) < limit and SERPER_API_KEYS and term_fa:
+        organic = await _serper_web_search(f"دانلود آهنگ {term_fa}", is_persian=True)
+        for res in organic:
+            opt = _parse_persian_serper_option(
+                str(res.get("title") or ""), str(res.get("link") or ""), req
+            )
+            if not opt:
+                continue
+            k_fa = f"{opt['artist_fa']}::{opt['song_title_fa']}"
+            k_en = f"{opt['artist_en'].lower()}::{opt['song_title_en'].lower()}"
+            if k_fa in seen_fa or k_en in seen_en:
+                continue
+            seen_fa.add(k_fa)
+            seen_en.add(k_en)
+            options.append(opt)
+            if len(options) >= limit:
+                break
+
     return options
 
 
@@ -597,27 +803,32 @@ def _score_mp3_link(url: str, want_remix: bool = False) -> int:
 
 async def _download_persian_mp3_via_serper(meta: dict) -> tuple[bytes, str, str] | None:
     """لایه ۱: یافتن و دانلود مستقیم فایل MP3 استودیویی از سایت‌های فارسی"""
-    if not SERPER_API_KEYS:
-        return None
+    pages: list[str] = []
+    pref_url = str(meta.get("preferred_page_url") or "").strip()
+    if pref_url.startswith("http") and _score_fa_page(pref_url) > 0:
+        pages.append(pref_url)
 
-    q_fa = meta.get("query_fa") or f"دانلود آهنگ {meta.get('song_title_fa') or meta.get('song_title_en')} {meta.get('artist_fa') or meta.get('artist_en')}"
-    organic = await _serper_web_search(f"{q_fa} mp3", is_persian=True)
-    if not organic:
-        return None
+    if SERPER_API_KEYS:
+        q_fa = meta.get("query_fa") or f"دانلود آهنگ {meta.get('song_title_fa') or meta.get('song_title_en')} {meta.get('artist_fa') or meta.get('artist_en')}"
+        organic = await _serper_web_search(f"{q_fa} mp3", is_persian=True)
+        scored_pages = sorted(
+            [(_score_fa_page(str(item.get("link") or "")), str(item.get("link") or "")) for item in organic],
+            key=lambda x: x[0],
+            reverse=True,
+        )
+        for sc, u in scored_pages:
+            if sc > 0 and u.startswith("http") and u not in pages:
+                pages.append(u)
+            if len(pages) >= 5:
+                break
 
-    scored_pages = sorted(
-        [(_score_fa_page(str(item.get("link") or "")), str(item.get("link") or "")) for item in organic],
-        key=lambda x: x[0],
-        reverse=True,
-    )
-    pages = [u for sc, u in scored_pages if sc > 0 and u.startswith("http")][:5]
     if not pages:
         return None
 
     want_remix = bool(meta.get("is_remix"))
     mp3_re = re.compile(r"https?://[^\s\"'<>\\]+?\.mp3(?:\?[^\s\"'<>\\]*)?", re.IGNORECASE)
 
-    for page_url in pages:
+    for page_url in pages[:5]:
         try:
             page_resp = await _get_http().get(page_url, timeout=8.0)
             if page_resp.status_code != 200 or not page_resp.text:
@@ -665,7 +876,6 @@ async def _download_persian_mp3_via_serper(meta: dict) -> tuple[bytes, str, str]
                             continue
 
                         data = bytes(buf)
-                        # بررسی اولیه هدر فایل صوتی (ID3 یا MPEG frame sync)
                         if not (data[:3] == b"ID3" or (data[0] == 0xFF and (data[1] & 0xE0) == 0xE0)):
                             continue
 
