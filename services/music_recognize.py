@@ -9,6 +9,7 @@ import re
 import tempfile
 import time
 from html import unescape as html_unescape
+from urllib.parse import urljoin
 
 import httpx
 
@@ -35,12 +36,13 @@ UPSTASH_REDIS_REST_URL = clean_env("UPSTASH_REDIS_REST_URL")
 UPSTASH_REDIS_REST_TOKEN = clean_env("UPSTASH_REDIS_REST_TOKEN")
 SETTINGS_REDIS_KEY = "octa:bot_settings"
 
-# متغیرهای اختیاری ACRCloud (برای سوت زدن و زمزمه بی‌کلام) و کوکی‌ها
+# متغیرهای اختیاری ACRCloud (سوت و زمزمه)، کوکی‌ها و Cobalt API
 ACRCLOUD_HOST = clean_env("ACRCLOUD_HOST")
 ACRCLOUD_ACCESS_KEY = clean_env("ACRCLOUD_ACCESS_KEY")
 ACRCLOUD_ACCESS_SECRET = clean_env("ACRCLOUD_ACCESS_SECRET")
 IG_COOKIES_B64 = clean_env("IG_COOKIES_B64")
 YT_COOKIES_B64 = clean_env("YT_COOKIES_B64")
+COBALT_API_URL = clean_env("COBALT_API_URL")
 
 MAX_SOCIAL_MEDIA_BYTES = 20 * 1024 * 1024
 
@@ -60,6 +62,11 @@ _BROWSER_HEADERS = {
         "Chrome/131.0.0.0 Safari/537.36"
     ),
     "Accept-Language": "en-US,en;q=0.9,fa;q=0.8",
+}
+
+_BOT_PREVIEW_HEADERS = {
+    "User-Agent": "TelegramBot (like TwitterBot)",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 }
 
 # استخراج لینک شبکه‌های اجتماعی پشتیبانی‌شده (اینستاگرام، تیک‌تاک، یوتیوب، ایکس)
@@ -192,7 +199,7 @@ async def toggle_bg_music_detect() -> tuple[bool, bool]:
 
 def get_music_recognize_status() -> str:
     shz = "shazamio ✅" if Shazam else "shazamio ❌"
-    ig_c = "IG Cookies ✅" if IG_COOKIES_B64 else "IG Embed"
+    ig_c = "IG Cookies ✅" if IG_COOKIES_B64 else "IG Mirror+GQL"
     acr = "ACRCloud ✅" if (ACRCLOUD_HOST and ACRCLOUD_ACCESS_KEY and ACRCLOUD_ACCESS_SECRET) else "ACRCloud ⚪"
     bg = "پس‌زمینه: روشن" if _bg_music_detect_enabled else "پس‌زمینه: خاموش"
     return f"{shz} | {ig_c} | {acr} | {bg}"
@@ -234,7 +241,6 @@ async def _extract_recognition_clip(
     ext: str = ".ogg",
     duration_hint: int = 0,
 ) -> tuple[bytes, str]:
-    """برش 13 ثانیه‌ای استاندارد MP3 از فایل صوتی یا ویدیویی برای تشخیص دقیق"""
     in_path, out_path = "", ""
     try:
         safe_ext = ext if (ext and ext.startswith(".")) else ".ogg"
@@ -425,11 +431,6 @@ async def recognize_music_from_media_bytes(
     allow_humming: bool = True,
     duration_hint: int = 0,
 ) -> dict | None:
-    """
-    شناسایی آهنگ از بایت‌های صوتی/ویدیویی:
-    - حالت پس‌زمینه (allow_humming=False): فقط shazamio سبک و رایگان
-    - حالت صریح (allow_humming=True): shazamio + پشتیبان اختیاری ACRCloud Humming
-    """
     if not raw_bytes:
         return None
     try:
@@ -451,7 +452,7 @@ async def recognize_music_from_media_bytes(
 
 
 # ==============================================================================
-# 4. تشخیص موزیک از لینک ریلز اینستاگرام، تیک‌تاک، یوتیوب شورتس و ایکس
+# 4. تشخیص موزیک از لینک ریلز اینستاگرام، تیک‌تاک، یوتیوب شورتس و ایکس (5 لایه)
 # ==============================================================================
 def _prepare_cookie_file(b64_data: str, filename: str) -> str | None:
     if not b64_data:
@@ -466,31 +467,204 @@ def _prepare_cookie_file(b64_data: str, filename: str) -> str | None:
         return None
 
 
-async def _fetch_instagram_embed_media(url: str) -> tuple[bytes | None, str, dict | None]:
-    """
-    لایه 1 برای ریلزهای عمومی اینستاگرام: خواندن صفحه Embed بدون نیاز به لاگین.
-    خروجی: (بایت ویدیو, پسوند, متادیتای اختیاری موزیک در صورت وجود)
-    """
-    m = _IG_SHORTCODE_RE.search(url)
-    if not m:
-        return None, ".mp4", None
+def _extract_meta_video_urls(html_text: str, base_url: str) -> list[str]:
+    urls: list[str] = []
+    for tag in re.findall(r"<meta\b[^>]+>", html_text, flags=re.IGNORECASE):
+        prop_m = re.search(r'(?:property|name)\s*=\s*["\']([^"\']+)["\']', tag, flags=re.IGNORECASE)
+        cont_m = re.search(r'content\s*=\s*["\']([^"\']+)["\']', tag, flags=re.IGNORECASE)
+        if not prop_m or not cont_m:
+            continue
+        prop = prop_m.group(1).strip().lower()
+        if prop in ("og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream"):
+            val = html_unescape(cont_m.group(1)).strip()
+            if val:
+                full = urljoin(base_url, val)
+                if full.startswith("http") and full not in urls:
+                    urls.append(full)
+    for vm in re.findall(r'<video[^>]+src\s*=\s*["\']([^"\']+)["\']', html_text, flags=re.IGNORECASE):
+        full = urljoin(base_url, html_unescape(vm).strip())
+        if full.startswith("http") and full not in urls:
+            urls.append(full)
+    return urls
 
-    shortcode = m.group(1)
+
+async def _download_media_stream(
+    media_url: str,
+    headers: dict | None = None,
+) -> tuple[bytes | None, str]:
+    try:
+        async with _get_social_http().stream(
+            "GET",
+            media_url,
+            headers=headers or _BROWSER_HEADERS,
+            timeout=22.0,
+        ) as resp:
+            if resp.status_code != 200:
+                return None, f"HTTP {resp.status_code}"
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if "text/html" in ctype or "application/json" in ctype:
+                return None, f"non-media ({ctype[:25]})"
+            clen = int(resp.headers.get("content-length") or 0)
+            if clen > MAX_SOCIAL_MEDIA_BYTES:
+                return None, "too-large"
+            buf = bytearray()
+            async for chunk in resp.aiter_bytes(chunk_size=65536):
+                buf.extend(chunk)
+                if len(buf) > MAX_SOCIAL_MEDIA_BYTES:
+                    return None, "too-large"
+            if len(buf) < 16384:
+                return None, f"too-small ({len(buf)}B)"
+            return bytes(buf), "ok"
+    except Exception as exc:
+        return None, type(exc).__name__
+
+
+async def _fetch_instagram_via_mirrors(shortcode: str) -> tuple[bytes | None, str, str]:
+    """لایه 1: عبور از بلاک IP دیتاسنتر با سرویس‌های واسط پیش‌نمایش اینستاگرام"""
+    mirror_urls = (
+        f"https://kkinstagram.com/reel/{shortcode}/",
+        f"https://d.ddinstagram.com/reel/{shortcode}/",
+        f"https://ddinstagram.com/reel/{shortcode}/",
+        f"https://eeinstagram.com/reel/{shortcode}/",
+    )
+    errs: list[str] = []
+    for murl in mirror_urls:
+        host = murl.split("/")[2]
+        try:
+            async with _get_social_http().stream(
+                "GET", murl, headers=_BOT_PREVIEW_HEADERS, timeout=14.0
+            ) as resp:
+                if resp.status_code != 200:
+                    errs.append(f"{host}:{resp.status_code}")
+                    continue
+                ctype = (resp.headers.get("content-type") or "").lower()
+                # اگر سرویس واسط مستقیم روی فایل ویدیو ریدایرکت کرد
+                if "video/" in ctype or "audio/" in ctype or "octet-stream" in ctype:
+                    buf = bytearray()
+                    too_big = False
+                    async for chunk in resp.aiter_bytes(chunk_size=65536):
+                        buf.extend(chunk)
+                        if len(buf) > MAX_SOCIAL_MEDIA_BYTES:
+                            too_big = True
+                            break
+                    if not too_big and len(buf) >= 16384:
+                        logger.info("IG Mirror direct video ok via %s (%d KB)", host, len(buf) // 1024)
+                        return bytes(buf), ".mp4", "ok"
+                    errs.append(f"{host}:bad-stream")
+                    continue
+
+                raw_html = await resp.aread()
+                html_text = raw_html[:600_000].decode("utf-8", errors="ignore")
+                video_urls = _extract_meta_video_urls(html_text, str(resp.url))
+                if not video_urls:
+                    errs.append(f"{host}:no-og-video")
+                    continue
+
+                for vurl in video_urls[:2]:
+                    data, st = await _download_media_stream(
+                        vurl, headers={**_BOT_PREVIEW_HEADERS, "Referer": murl}
+                    )
+                    if data:
+                        logger.info("IG Mirror og:video ok via %s (%d KB)", host, len(data) // 1024)
+                        return data, ".mp4", "ok"
+                    errs.append(f"{host}:dl-{st}")
+        except Exception as exc:
+            errs.append(f"{host}:{type(exc).__name__}")
+
+    return None, ".mp4", ", ".join(errs[:3])
+
+
+async def _fetch_instagram_via_graphql(shortcode: str) -> tuple[bytes | None, str, dict | None, str]:
+    """لایه 2: استعلام GraphQL عمومی اینستاگرام (هم ویدیو و هم متادیتای رسمی موزیک ریلز)"""
+    gql_headers = {
+        **_BROWSER_HEADERS,
+        "Content-Type": "application/x-www-form-urlencoded",
+        "X-IG-App-ID": "936619743392459",
+        "X-FB-LSD": "AVqbxe3J_YA",
+        "X-ASBD-ID": "129477",
+        "Origin": "https://www.instagram.com",
+        "Referer": f"https://www.instagram.com/reel/{shortcode}/",
+    }
+    variables = json.dumps({
+        "shortcode": shortcode,
+        "fetch_comment_count": 0,
+        "fetch_related_profile_media_count": 0,
+        "parent_comment_count": 0,
+        "child_comment_count": 0,
+        "fetch_like_count": 0,
+        "fetch_tagged_user_count": 0,
+        "fetch_preview_comment_count": 0,
+        "has_threaded_comments": False,
+        "hoisted_comment_id": None,
+        "hoisted_reply_id": None,
+    })
+
+    meta_match: dict | None = None
+    last_err = "empty"
+    for doc_id in ("8845758582119845", "10015901848480474"):
+        try:
+            resp = await _get_social_http().post(
+                "https://www.instagram.com/graphql/query",
+                headers=gql_headers,
+                data={
+                    "lsd": "AVqbxe3J_YA",
+                    "variables": variables,
+                    "doc_id": doc_id,
+                },
+                timeout=12.0,
+            )
+            if resp.status_code != 200:
+                last_err = f"HTTP {resp.status_code}"
+                continue
+            payload = resp.json()
+            media = (payload.get("data") or {}).get("xdt_shortcode_media") or {}
+            if not isinstance(media, dict) or not media:
+                last_err = "no-media-node"
+                continue
+
+            # استخراج متادیتای رسمی موزیک ثبت‌شده روی ریلز (در صورت وجود)
+            music_info = media.get("clips_music_attribution_info") or {}
+            if isinstance(music_info, dict) and not music_info.get("uses_original_audio"):
+                s_name = str(music_info.get("song_name") or "").strip()
+                a_name = str(music_info.get("artist_name") or "").strip()
+                if s_name and not _is_generic_audio_label(s_name):
+                    meta_match = _build_music_req_from_match(s_name, a_name, engine="Instagram GraphQL Meta")
+
+            vurl = str(media.get("video_url") or "").strip()
+            if vurl.startswith("http"):
+                data, st = await _download_media_stream(
+                    vurl, headers={**_BROWSER_HEADERS, "Referer": "https://www.instagram.com/"}
+                )
+                if data:
+                    logger.info("IG GraphQL video ok (%d KB)", len(data) // 1024)
+                    return data, ".mp4", meta_match, "ok"
+                last_err = f"dl-{st}"
+            else:
+                last_err = "no-video-url"
+        except Exception as exc:
+            last_err = type(exc).__name__
+
+    return None, ".mp4", meta_match, last_err
+
+
+async def _fetch_instagram_embed_media(shortcode: str) -> tuple[bytes | None, str, dict | None, str]:
+    """لایه 3: خواندن صفحه Embed مستقیم اینستاگرام"""
     embed_urls = (
         f"https://www.instagram.com/reel/{shortcode}/embed/captioned/",
         f"https://www.instagram.com/p/{shortcode}/embed/captioned/",
     )
     meta_match: dict | None = None
+    last_err = "no-video"
 
     for eurl in embed_urls:
         try:
             resp = await _get_social_http().get(eurl, timeout=12.0)
             if resp.status_code != 200 or not resp.text:
+                last_err = f"HTTP {resp.status_code}"
                 continue
             body = resp.text
 
-            # بررسی وجود نام آهنگ رسمی در داده‌های صفحه Embed (پشتیبان)
-            m_title = re.search(r'"(?:song_title|audio_title|music_title)"\s*:\s*"([^"]+)"', body)
+            m_title = re.search(r'"(?:song_title|audio_title|music_title|song_name)"\s*:\s*"([^"]+)"', body)
             m_artist = re.search(r'"(?:artist_name|display_artist|music_artist)"\s*:\s*"([^"]+)"', body)
             if m_title:
                 raw_t = bytes(m_title.group(1), "utf-8").decode("unicode_escape", errors="ignore").strip()
@@ -500,9 +674,8 @@ async def _fetch_instagram_embed_media(url: str) -> tuple[bytes | None, str, dic
                     else ""
                 )
                 if not _is_generic_audio_label(raw_t):
-                    meta_match = _build_music_req_from_match(raw_t, raw_a, engine="Instagram Audio Meta")
+                    meta_match = _build_music_req_from_match(raw_t, raw_a, engine="Instagram Embed Meta")
 
-            # استخراج لینک مستقیم ویدیو MP4
             video_url = ""
             for pat in (
                 r'"video_url"\s*:\s*"(https?:[^"]+)"',
@@ -518,39 +691,54 @@ async def _fetch_instagram_embed_media(url: str) -> tuple[bytes | None, str, dic
                         break
 
             if not video_url:
+                last_err = "login-wall-or-csr"
                 continue
 
-            async with _get_social_http().stream(
-                "GET",
-                video_url,
-                headers={**_BROWSER_HEADERS, "Referer": "https://www.instagram.com/"},
-                timeout=22.0,
-            ) as vr:
-                if vr.status_code != 200:
-                    continue
-                clen = int(vr.headers.get("content-length") or 0)
-                if clen > MAX_SOCIAL_MEDIA_BYTES:
-                    continue
-                buf = bytearray()
-                too_big = False
-                async for chunk in vr.aiter_bytes(chunk_size=65536):
-                    buf.extend(chunk)
-                    if len(buf) > MAX_SOCIAL_MEDIA_BYTES:
-                        too_big = True
-                        break
-                if not too_big and len(buf) > 16384:
-                    logger.info("Instagram Embed video downloaded (%d KB)", len(buf) // 1024)
-                    return bytes(buf), ".mp4", meta_match
+            data, st = await _download_media_stream(
+                video_url, headers={**_BROWSER_HEADERS, "Referer": "https://www.instagram.com/"}
+            )
+            if data:
+                logger.info("IG Embed video ok (%d KB)", len(data) // 1024)
+                return data, ".mp4", meta_match, "ok"
+            last_err = f"dl-{st}"
         except Exception as exc:
-            logger.warning("Instagram embed fetch failed (%s): %s", eurl, exc)
+            last_err = type(exc).__name__
 
-    return None, ".mp4", meta_match
+    return None, ".mp4", meta_match, last_err
 
 
-def _download_social_with_ytdlp_sync(url: str) -> tuple[bytes | None, str, dict | None]:
-    """لایه 2: استخراج صدا/ویدیو با yt-dlp (پشتیبانی از تیک‌تاک، شورتس، ایکس و اینستاگرام با کوکی اختیاری)"""
+async def _fetch_via_cobalt(url: str) -> tuple[bytes | None, str, str]:
+    """لایه 4 (اختیاری): دانلود از سرور Cobalt در صورت تنظیم COBALT_API_URL"""
+    if not COBALT_API_URL:
+        return None, ".mp4", "disabled"
+    try:
+        resp = await _get_social_http().post(
+            COBALT_API_URL.rstrip("/") + "/",
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            },
+            json={"url": url, "downloadMode": "audio", "audioFormat": "mp3"},
+            timeout=15.0,
+        )
+        if resp.status_code != 200:
+            return None, ".mp3", f"HTTP {resp.status_code}"
+        data_json = resp.json()
+        dl_url = str(data_json.get("url") or "").strip()
+        if not dl_url.startswith("http"):
+            return None, ".mp3", "no-url"
+        raw, st = await _download_media_stream(dl_url)
+        if raw:
+            return raw, ".mp3", "ok"
+        return None, ".mp3", f"dl-{st}"
+    except Exception as exc:
+        return None, ".mp3", type(exc).__name__
+
+
+def _download_social_with_ytdlp_sync(url: str) -> tuple[bytes | None, str, dict | None, str]:
+    """لایه 5: استخراج صدا/ویدیو با yt-dlp"""
     if yt_dlp is None:
-        return None, ".mp4", None
+        return None, ".mp4", None, "not-installed"
 
     low_url = url.lower()
     cookie_file = None
@@ -586,8 +774,9 @@ def _download_social_with_ytdlp_sync(url: str) -> tuple[bytes | None, str, dict 
                             track_name, artist_name, engine="Platform Audio Meta"
                         )
         except Exception as exc:
-            logger.warning("yt-dlp social download failed (%s): %s", url[:60], exc)
-            return None, ".mp4", None
+            err_short = re.sub(r"\s+", " ", str(exc))[:90]
+            logger.warning("yt-dlp social download failed (%s): %s", url[:60], err_short)
+            return None, ".mp4", None, err_short
 
         for fname in os.listdir(tmpdir):
             fpath = os.path.join(tmpdir, fname)
@@ -595,14 +784,14 @@ def _download_social_with_ytdlp_sync(url: str) -> tuple[bytes | None, str, dict 
                 with open(fpath, "rb") as f:
                     data = f.read()
                 ext = os.path.splitext(fname)[1].lower() or ".mp4"
-                return data, ext, meta_match
+                return data, ext, meta_match, "ok"
 
-    return None, ".mp4", meta_match
+    return None, ".mp4", meta_match, "empty-file"
 
 
 async def recognize_music_from_social_url(url: str) -> tuple[dict | None, str]:
     """
-    شناسایی موزیک از لینک ریلز اینستاگرام، تیک‌تاک، یوتیوب شورتس یا ایکس.
+    شناسایی موزیک از لینک ریلز اینستاگرام، تیک‌تاک، یوتیوب شورتس یا ایکس (5 لایه).
     خروجی: (دیکشنری موزیک شناسایی‌شده یا None، وضعیت: 'ok' | 'access_blocked' | 'not_recognized')
     """
     global _last_recognize_error
@@ -610,20 +799,57 @@ async def recognize_music_from_social_url(url: str) -> tuple[dict | None, str]:
     media_bytes: bytes | None = None
     media_ext = ".mp4"
     fallback_meta: dict | None = None
+    trace: list[str] = []
 
-    # لایه 1: صفحه Embed اینستاگرام (بدون نیاز به لاگین)
-    if "instagram.com" in low or "instagr.am" in low:
-        media_bytes, media_ext, fallback_meta = await _fetch_instagram_embed_media(url)
+    ig_match = _IG_SHORTCODE_RE.search(url)
+    if ig_match:
+        shortcode = ig_match.group(1)
 
-    # لایه 2: yt-dlp (اصلی برای تیک‌تاک/شورتس/ایکس + پشتیبان برای اینستاگرام)
+        # لایه 1: سرویس‌های واسط پیش‌نمایش (بهترین راهکار عبور از بلاک IP دیتاسنتر بدون کوکی)
+        m_bytes, m_ext, m_err = await _fetch_instagram_via_mirrors(shortcode)
+        if m_bytes:
+            media_bytes, media_ext = m_bytes, m_ext
+        else:
+            trace.append(f"Mirror({m_err})")
+
+        # لایه 2: GraphQL عمومی اینستاگرام
+        if media_bytes is None:
+            g_bytes, g_ext, g_meta, g_err = await _fetch_instagram_via_graphql(shortcode)
+            if g_meta and not fallback_meta:
+                fallback_meta = g_meta
+            if g_bytes:
+                media_bytes, media_ext = g_bytes, g_ext
+            else:
+                trace.append(f"GQL({g_err})")
+
+        # لایه 3: صفحه Embed مستقیم
+        if media_bytes is None:
+            e_bytes, e_ext, e_meta, e_err = await _fetch_instagram_embed_media(shortcode)
+            if e_meta and not fallback_meta:
+                fallback_meta = e_meta
+            if e_bytes:
+                media_bytes, media_ext = e_bytes, e_ext
+            else:
+                trace.append(f"Embed({e_err})")
+
+    # لایه 4: Cobalt API (در صورت تنظیم COBALT_API_URL)
+    if media_bytes is None and COBALT_API_URL:
+        c_bytes, c_ext, c_err = await _fetch_via_cobalt(url)
+        if c_bytes:
+            media_bytes, media_ext = c_bytes, c_ext
+        else:
+            trace.append(f"Cobalt({c_err})")
+
+    # لایه 5: yt-dlp (اصلی برای تیک‌تاک/شورتس/ایکس + پشتیبان اینستاگرام با کوکی اختیاری)
     if media_bytes is None and yt_dlp is not None:
-        yt_bytes, yt_ext, yt_meta = await asyncio.to_thread(_download_social_with_ytdlp_sync, url)
+        yt_bytes, yt_ext, yt_meta, yt_err = await asyncio.to_thread(_download_social_with_ytdlp_sync, url)
+        if yt_meta and not fallback_meta:
+            fallback_meta = yt_meta
         if yt_bytes:
             media_bytes, media_ext = yt_bytes, yt_ext
-        if not fallback_meta and yt_meta:
-            fallback_meta = yt_meta
+        else:
+            trace.append(f"yt-dlp({yt_err})")
 
-    # اگر ویدیو/صدا با موفقیت دریافت شد، اولویت با تشخیص دقیق Shazam روی خود صداست
     if media_bytes:
         match = await recognize_music_from_media_bytes(
             media_bytes, ext=media_ext, allow_humming=True
@@ -632,14 +858,13 @@ async def recognize_music_from_social_url(url: str) -> tuple[dict | None, str]:
             return match, "ok"
         if fallback_meta:
             return fallback_meta, "ok"
-        _last_recognize_error = "Social Link: ویدیو بررسی شد اما آهنگ توسط Shazam شناسایی نشد."
+        _last_recognize_error = "Social Link: ویدیو دانلود شد اما آهنگ توسط Shazam شناسایی نشد."
         return None, "not_recognized"
 
-    # اگر فایل ویدیو دانلود نشد ولی متادیتای رسمی آهنگ از Embed استخراج شده بود
     if fallback_meta:
         return fallback_meta, "ok"
 
-    _last_recognize_error = f"Social Link Blocked: امکان باز کردن مستقیم لینک ({url[:50]}) فراهم نشد."
+    _last_recognize_error = f"Social Link Blocked: {' | '.join(trace)[:220]}"
     return None, "access_blocked"
 
 
