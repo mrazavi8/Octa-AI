@@ -56,6 +56,17 @@ from services.audio import (
 from services.image_search import get_image_search_status, search_and_download_images
 from services.media import edit_image, generate_image
 from services.music import generate_music, get_music_pool_status
+from services.music_recognize import (
+    ensure_music_detect_settings_loaded,
+    get_last_music_recognize_error,
+    get_music_recognize_status,
+    is_bg_music_detect_enabled,
+    is_explicit_voice_music_find_request,
+    is_meaningless_transcription,
+    recognize_music_from_lyrics,
+    recognize_music_from_media_bytes,
+    toggle_bg_music_detect,
+)
 from services.music_search import (
     build_fallback_music_request,
     detect_music_search_request,
@@ -146,9 +157,11 @@ NON_RETRY_STREAM_ERRORS = (
 
 BOT_USERNAME = "@AIOctabot"
 DRAFT_STREAM_INTERVAL = 0.25
-MODEL_COOLDOWN_SECONDS = 900      # ۱۵ دقیقه استراحت برای مدل‌های تایم‌اوت یا شلوغ
-AUTH_COOLDOWN_SECONDS = 3600      # ۱ ساعت استراحت برای خطای احراز هویت
+MODEL_COOLDOWN_SECONDS = 900      # 15 دقیقه استراحت برای مدل‌های تایم‌اوت یا شلوغ
+AUTH_COOLDOWN_SECONDS = 3600      # 1 ساعت استراحت برای خطای احراز هویت
 ADMIN_SORT_PAGE_SIZE = 10
+MAX_VIDEO_RECOGNIZE_BYTES = 20 * 1024 * 1024
+MIN_BG_MUSIC_VOICE_SEC = 4        # حداقل طول ویس (ثانیه) برای اسکن بی‌صدای موزیک پس‌زمینه
 
 # اولویت مسیر تخصصی (سؤالات اصلی) و مسیر سریع (احوالپرسی و تشکر)
 CHAT_PROVIDER_ORDER = os.getenv("CHAT_PROVIDER_ORDER", "tooken,groq,gemini").strip().strip('"').strip("'")
@@ -422,11 +435,13 @@ async def safe_edit_or_send(
     raw_text: str,
     update: Update,
     add_tts_button: bool = False,
-) -> None:
+) -> tuple[Message | None, bool]:
+    """ارسال یا ویرایش امن پاسخ + بازگرداندن آخرین پیام ارسالی و وضعیت نمایش دکمه ویس"""
     text = (raw_text or "").strip() or "پاسخ معتبری دریافت نشد؛ لطفاً دوباره ارسال کنید."
     chunks = split_text_smart(text, max_len=3600)
     sent_msg = message
     orig_id = update.message.message_id if update.message else None
+    has_tts_btn = bool(add_tts_button and len(text) <= 1800)
 
     for idx, chunk in enumerate(chunks):
         formatted = markdown_to_telegram_html(chunk)
@@ -435,7 +450,7 @@ async def safe_edit_or_send(
             InlineKeyboardMarkup(
                 [[InlineKeyboardButton("🔊 شنیدن این پاسخ با ویس", callback_data="tts_this")]]
             )
-            if (add_tts_button and is_last and len(text) <= 1800)
+            if (has_tts_btn and is_last)
             else None
         )
 
@@ -482,10 +497,12 @@ async def safe_edit_or_send(
                     chunk, reply_markup=markup, reply_to_message_id=orig_id
                 )
 
-    if add_tts_button and sent_msg and len(text) <= 1800:
+    if has_tts_btn and sent_msg:
         if len(tts_reply_cache) > 200:
             tts_reply_cache.clear()
         tts_reply_cache[(sent_msg.chat_id, sent_msg.message_id)] = text
+
+    return sent_msg, has_tts_btn
 
 
 def get_image_source(msg: Message | None):
@@ -511,6 +528,22 @@ def get_audio_source(msg: Message | None):
         fname = msg.audio.file_name or "audio.mp3"
         return msg.audio, fname, msg.audio.mime_type or "audio/mpeg"
     return None, None, None
+
+
+def get_video_source(msg: Message | None):
+    """استخراج ویدیو یا ویدیومسیج دایره‌ای (برای تشخیص موزیک در درخواست صریح)"""
+    if not msg:
+        return None, None, False
+    if msg.video:
+        too_big = (msg.video.file_size or 0) > MAX_VIDEO_RECOGNIZE_BYTES
+        return msg.video, ".mp4", too_big
+    if msg.video_note:
+        too_big = (msg.video_note.file_size or 0) > MAX_VIDEO_RECOGNIZE_BYTES
+        return msg.video_note, ".mp4", too_big
+    if msg.document and (msg.document.mime_type or "").startswith("video/"):
+        too_big = (msg.document.file_size or 0) > MAX_VIDEO_RECOGNIZE_BYTES
+        return msg.document, ".mp4", too_big
+    return None, None, False
 
 
 async def download_tg_bytes(file_obj) -> bytes:
@@ -765,7 +798,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "کارهایی که می‌تونی همین الان از من بخوای:\n"
         "• 💬 <b>گفت‌وگو و تحلیل تصویر:</b> هر سؤال متنی، پیام فورواردی یا عکسی بفرست.\n"
         "• 🔎 <b>جستجو و ارسال عکس واقعی:</b> عکس هر محصول، برند یا مدلی رو بخوای از گوگل برات پیدا می‌کنم و می‌فرستم.\n"
-        "• 🎧 <b>جستجو و ارسال موزیک:</b> اسم هر آهنگ و خواننده‌ای رو بگو تا فایل کاملش رو برات بفرستم.\n"
+        "• 🎧 <b>جستجو و تشخیص موزیک:</b> اسم آهنگ رو بگو یا تیکه‌ای از آهنگ/ویدیو رو بفرست تا موزیک کاملش رو برات بفرستم.\n"
         "• 🎤 <b>درک ویس:</b> ویس بفرست تا بفهمم و جواب بدم (حتی با ریپلای ویس روی عکس!).\n"
         "• 🎨 <b>ساخت و ادیت عکس:</b> بگو چی طراحی کنم یا روی عکست ریپلای کن و تغییرش رو بگو.\n"
         "• 🔊 <b>تولید ویس فارسی:</b> بنویس «این متنو برام بخون» یا دکمه زیر پیام‌ها رو بزن (انتخاب گوینده: /setvoice).\n"
@@ -795,7 +828,7 @@ async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def _build_debug_html() -> str:
-    await ensure_voices_loaded()
+    await asyncio.gather(ensure_voices_loaded(), ensure_music_detect_settings_loaded())
     now = time.monotonic()
     lines = []
     for p in _get_ordered_providers(is_fast=False):
@@ -829,17 +862,21 @@ async def _build_debug_html() -> str:
     img_search_status = get_image_search_status()
     music_search_status = get_music_search_status()
     music_search_err = get_last_music_search_error()
+    music_rec_status = get_music_recognize_status()
+    music_rec_err = get_last_music_recognize_error()
     users_total = await get_users_count()
     storage_status = get_storage_status()
     catalog = get_voice_catalog()
     vis_count = len(get_visible_catalog())
-    voices_mode = f"چندصدایی (صفحه‌بندی {get_voice_page_size()}تایی)" if is_multi_voice_mode() else "۲ صدایی ساده"
+    voices_mode = f"چندصدایی (صفحه‌بندی {get_voice_page_size()}تایی)" if is_multi_voice_mode() else "2 صدایی ساده"
 
     all_errs = list(last_errors[-6:])
     if tts_err:
         all_errs.append(f"Fish Audio TTS: {tts_err}")
     if music_search_err:
         all_errs.append(f"Music Search: {music_search_err}")
+    if music_rec_err:
+        all_errs.append(f"Music Recognize: {music_rec_err}")
     errors_text = "\n".join(f"• {e}" for e in all_errs) if all_errs else "خطایی ثبت نشده است."
 
     return (
@@ -851,6 +888,7 @@ async def _build_debug_html() -> str:
         f"• BlazeAPI Failover: {blaze_status}\n"
         f"• Google Image Search: {html.escape(img_search_status)}\n"
         f"• Music Search/Download: {html.escape(music_search_status)}\n"
+        f"• Voice/Video Music ID: {html.escape(music_rec_status)}\n"
         f"• Fish Audio TTS: {html.escape(tts_status)}\n"
         f"• کاتالوگ گوینده‌ها (/setvoice): <b>{vis_count}</b> فعال از {len(catalog)} ({voices_mode})\n"
         f"• HuggingFace Music: {html.escape(hf_status)}\n\n"
@@ -925,11 +963,11 @@ def _extract_broadcast_text_and_entities(msg: Message) -> tuple[str, list[Messag
 
 BROADCAST_GUIDE_HTML = (
     "📢 <b>راهنمای ارسال همگانی:</b>\n\n"
-    "• <b>روش ۱ (کپی تمیز بدون نام فرستنده — عکس، موزیک و متن فرمت‌شده):</b>\n"
+    "• <b>روش 1 (کپی تمیز بدون نام فرستنده — عکس، موزیک و متن فرمت‌شده):</b>\n"
     "  پیام را بفرستید، رویش <b>ریپلای</b> کنید و بنویسید <code>/broadcast</code>\n\n"
-    "• <b>روش ۲ (حفظ کامل اموجی‌های متحرک پرمیوم):</b>\n"
+    "• <b>روش 2 (حفظ کامل اموجی‌های متحرک پرمیوم):</b>\n"
     "  روی پیام (یا پست فورواردی از کانالتان) <b>ریپلای</b> کنید و بنویسید <code>/broadcast forward</code>\n\n"
-    "• <b>روش ۳ (ارسال مستقیم با حفظ بولد/ایتالیک/لینک):</b>\n"
+    "• <b>روش 3 (ارسال مستقیم با حفظ بولد/ایتالیک/لینک):</b>\n"
     "  بنویسید: <code>/broadcast متن فرمت‌شده شما...</code>"
 )
 
@@ -1139,7 +1177,7 @@ async def _voice_recording_indicator(
 
 
 # ==============================================================================
-# بخش ۰: ارسال موزیک واقعی (جستجو + کش Redis + تگ‌گذاری اختصاصی @AIOctabot)
+# بخش ۰: ارسال موزیک واقعی + تشخیص موزیک پس‌زمینه (حالت کافه)
 # ==============================================================================
 async def _deliver_found_music(
     bot,
@@ -1220,7 +1258,8 @@ async def _deliver_found_music(
                     )
                 )
 
-        last_success_info = f"Music Search ({res['engine']} | {title_en})"
+        rec_tag = f" via {req['recognized_by']}" if req.get("recognized_by") else ""
+        last_success_info = f"Music Search ({res['engine']}{rec_tag} | {title_en})"
         await _safe_delete(status_message)
         return res
     finally:
@@ -1231,6 +1270,53 @@ async def _deliver_found_music(
             await indicator_task
         except asyncio.CancelledError:
             pass
+
+
+async def _attach_bg_music_button(
+    bot,
+    sent_msg: Message | None,
+    orig_msg_id: int,
+    user_id: int,
+    bg_task: asyncio.Task,
+    has_tts_btn: bool,
+) -> None:
+    """حالت کافه: افزودن بی‌صدا و ظریف دکمه «موزیک پس‌زمینه» زیر پاسخ متنی پس از اتمام اسکن Shazam"""
+    if not sent_msg:
+        return
+    try:
+        track_req = await asyncio.wait_for(bg_task, timeout=10.0)
+    except Exception:
+        return
+    if not track_req or not track_req.get("song_title_en"):
+        return
+
+    if len(music_search_pick_cache) > 200:
+        music_search_pick_cache.clear()
+    tok = f"bg_{user_id % 10000}_{int(time.time() * 1000) % 1_000_000}"
+    music_search_pick_cache[tok] = {
+        **track_req,
+        "orig_msg_id": orig_msg_id,
+        "keep_msg": True,
+    }
+
+    title_lbl = (track_req.get("song_title_fa") or track_req["song_title_en"])[:28]
+    rows: list[list[InlineKeyboardButton]] = []
+    if has_tts_btn:
+        rows.append([InlineKeyboardButton("🔊 شنیدن این پاسخ با ویس", callback_data="tts_this")])
+    rows.append([
+        InlineKeyboardButton(
+            f"🎵 موزیک پس‌زمینه: {title_lbl} (دانلود)",
+            callback_data=f"ms:pick:{tok}",
+        )
+    ])
+    try:
+        await bot.edit_message_reply_markup(
+            chat_id=sent_msg.chat_id,
+            message_id=sent_msg.message_id,
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+    except TelegramError:
+        pass
 
 
 async def music_search_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1280,7 +1366,9 @@ async def music_search_callback_handler(update: Update, context: ContextTypes.DE
                 req=item,
                 is_private=(query.message.chat.type == "private"),
             )
-            await _safe_delete(query.message)
+            # اگر دکمه زیر پاسخ متنی (حالت کافه) بوده، پیام اصلی را پاک نکن
+            if not item.get("keep_msg"):
+                await _safe_delete(query.message)
         except Exception as exc:
             logger.error("خطا در دانلود موزیک انتخابی: %s", exc)
             try:
@@ -1302,7 +1390,7 @@ async def music_search_callback_handler(update: Update, context: ContextTypes.DE
 
 
 # ==============================================================================
-# بخش ۱: منوی صفحه‌بندی هوشمند انتخاب گوینده (/setvoice) و دکمه‌های زیر ویس
+# بخش ۱: منوی دو مرحله‌ای انتخاب گوینده (/setvoice) + صفحه‌بندی هوشمند با اعداد لاتین
 # ==============================================================================
 def _build_rtl_pagination_row(
     pages: list[list[dict]],
@@ -1311,7 +1399,7 @@ def _build_rtl_pagination_row(
     prev_cb: str,
     noop_cb: str,
 ) -> list[InlineKeyboardButton] | None:
-    """نوار صفحه‌بندی راست‌به‌چپ (RTL) با شمارشگر تعداد گوینده‌های باقی‌مانده"""
+    """نوار صفحه‌بندی راست‌به‌چپ (RTL) با ارقام لاتین یکدست"""
     total_pages = len(pages)
     if total_pages <= 1:
         return None
@@ -1320,7 +1408,7 @@ def _build_rtl_pagination_row(
     if page == 0:
         return [
             InlineKeyboardButton(f"◀️ {remaining_after} گوینده دیگر", callback_data=next_cb),
-            InlineKeyboardButton(f"صفحه ۱ از {total_pages}", callback_data=noop_cb),
+            InlineKeyboardButton(f"صفحه 1 از {total_pages}", callback_data=noop_cb),
         ]
     if page >= total_pages - 1:
         return [
@@ -1334,17 +1422,12 @@ def _build_rtl_pagination_row(
     ]
 
 
-def _build_setvoice_view(
-    prefs: dict,
-    active_tab: str | None = None,
-    page: int | None = None,
-) -> tuple[str, InlineKeyboardMarkup]:
-    """ساخت هوشمند متن و دکمه‌های منوی /setvoice با صفحه‌بندی هوشمند و ترتیب ۳ لایه"""
+def _build_setvoice_home_view(prefs: dict) -> tuple[str, InlineKeyboardMarkup]:
+    """مرحله 1 منوی /setvoice: صفحه ورود فوق‌خلوت بدون خطای دید ستونی"""
     active = get_active_voice(prefs)
-    multi = is_multi_voice_mode()
     rows: list[list[InlineKeyboardButton]] = []
 
-    if not multi:
+    if not is_multi_voice_mode():
         text = (
             "🎙 <b>انتخاب گوینده پیش‌فرض ویس‌ها</b>\n"
             f"گوینده فعال شما: <b>{html.escape(active['name'])} ({gender_label(active['gender'])})</b>\n\n"
@@ -1358,84 +1441,131 @@ def _build_setvoice_view(
                 InlineKeyboardButton("🎧 نمونه", callback_data=f"sv:smp:{v['key']}"),
                 InlineKeyboardButton(label, callback_data=f"sv:pick:{v['key']}:0"),
             ])
-    else:
-        tab = active_tab if active_tab in ("female", "male") else prefs["default_gender"]
-        if not get_visible_voices_by_gender(tab):
-            tab = "female" if get_visible_voices_by_gender("female") else "male"
+        rows.append([InlineKeyboardButton("❌ بستن", callback_data="sv:close")])
+        return text, InlineKeyboardMarkup(rows)
 
-        f_list = get_ordered_visible_voices("female")
-        m_list = get_ordered_visible_voices("male")
-        ordered = f_list if tab == "female" else m_list
-        pages = paginate_voices(ordered)
+    f_list = get_ordered_visible_voices("female")
+    m_list = get_ordered_visible_voices("male")
+    f_voice = get_voice_by_key(prefs["female_voice"])
+    m_voice = get_voice_by_key(prefs["male_voice"])
 
-        selected_slot_key = prefs["female_voice"] if tab == "female" else prefs["male_voice"]
-        if page is None:
-            cur_page = find_voice_page_index(pages, selected_slot_key)
-        else:
-            cur_page = max(0, min(len(pages) - 1, page))
+    text = (
+        "🎙 <b>انتخاب گوینده پیش‌فرض ویس‌ها</b>\n"
+        f"• حالت فعال فعلی: <b>{gender_label(active['gender'])} ({html.escape(active['name'])})</b>\n"
+        f"• جایگاه خانم: <b>{html.escape(f_voice['name']) if f_voice else '—'}</b> | "
+        f"جایگاه آقا: <b>{html.escape(m_voice['name']) if m_voice else '—'}</b>\n\n"
+        "برای تغییر جنسیت پیش‌فرض یا مشاهده لیست گوینده‌های هر دسته، گزینه مورد نظر را انتخاب کنید:"
+    )
 
-        page_items = pages[cur_page] if pages else []
-        start_num = sum(len(p) for p in pages[:cur_page]) + 1 if page_items else 0
-        end_num = start_num + len(page_items) - 1 if page_items else 0
-
-        f_voice = get_voice_by_key(prefs["female_voice"])
-        m_voice = get_voice_by_key(prefs["male_voice"])
-        pop_keys = set(get_top_popular_keys(tab, limit=2))
-        has_pop = bool(pop_keys)
-        has_new = any(is_voice_new(v) for v in ordered)
-
-        legend_parts = []
-        if has_pop:
-            legend_parts.append("🔥 پرطرفدار")
-        if has_new:
-            legend_parts.append("🆕 جدید")
-        legend_line = f"\n<i>{' | '.join(legend_parts)}</i>" if legend_parts else ""
-        range_line = f"\n• نمایش <b>{start_num} تا {end_num}</b> از <b>{len(ordered)}</b> گوینده" if len(pages) > 1 else ""
-
-        text = (
-            "🎙 <b>انتخاب گوینده پیش‌فرض ویس‌ها</b>\n"
-            f"• حالت فعال فعلی: <b>{gender_label(active['gender'])} ({html.escape(active['name'])})</b>\n"
-            f"• جایگاه خانم: <b>{html.escape(f_voice['name']) if f_voice else '—'}</b> | "
-            f"جایگاه آقا: <b>{html.escape(m_voice['name']) if m_voice else '—'}</b>"
-            f"{range_line}{legend_line}\n\n"
-            "برای تست هر صدا روی «🎧 نمونه» بزنید و با زدن روی نام گوینده، پیش‌فرض را تغییر دهید."
-        )
-
+    if f_list and m_list:
         f_def_mark = " ✅" if prefs["default_gender"] == "female" else ""
         m_def_mark = " ✅" if prefs["default_gender"] == "male" else ""
-        if f_list and m_list:
-            rows.append([
-                InlineKeyboardButton(f"👨 پیش‌فرض: آقا{m_def_mark}", callback_data="sv:gen:m"),
-                InlineKeyboardButton(f"👩 پیش‌فرض: خانم{f_def_mark}", callback_data="sv:gen:f"),
-            ])
-            f_tab_lbl = f"👩 خانم‌ها ({len(f_list)}) ▾" if tab == "female" else f"👩 خانم‌ها ({len(f_list)})"
-            m_tab_lbl = f"👨 آقایان ({len(m_list)}) ▾" if tab == "male" else f"👨 آقایان ({len(m_list)})"
-            rows.append([
-                InlineKeyboardButton(m_tab_lbl, callback_data="sv:tab:m"),
-                InlineKeyboardButton(f_tab_lbl, callback_data="sv:tab:f"),
-            ])
+        rows.append([
+            InlineKeyboardButton(f"👨 پیش‌فرض: آقا{m_def_mark}", callback_data="sv:gen:m"),
+            InlineKeyboardButton(f"👩 پیش‌فرض: خانم{f_def_mark}", callback_data="sv:gen:f"),
+        ])
 
-        tab_code = "f" if tab == "female" else "m"
-        for v in page_items:
-            mark = "✅ " if v["key"] == selected_slot_key else ""
-            badges = get_voice_badges(v, pop_keys)
-            label = f"{mark}{badges}{voice_display_name(v)}"
-            rows.append([
-                InlineKeyboardButton("🎧 نمونه", callback_data=f"sv:smp:{v['key']}"),
-                InlineKeyboardButton(label, callback_data=f"sv:pick:{v['key']}:{cur_page}"),
-            ])
+    if m_list:
+        m_cur = m_voice["name"] if m_voice else m_list[0]["name"]
+        rows.append([
+            InlineKeyboardButton(
+                f"👨 لیست گوینده‌های آقا ({len(m_list)} صدا · فعلی: {m_cur}) ◀️",
+                callback_data="sv:list:m",
+            )
+        ])
+    if f_list:
+        f_cur = f_voice["name"] if f_voice else f_list[0]["name"]
+        rows.append([
+            InlineKeyboardButton(
+                f"👩 لیست گوینده‌های خانم ({len(f_list)} صدا · فعلی: {f_cur}) ◀️",
+                callback_data="sv:list:f",
+            )
+        ])
 
-        nav_row = _build_rtl_pagination_row(
-            pages,
-            cur_page,
-            next_cb=f"sv:tab:{tab_code}:{cur_page + 1}",
-            prev_cb=f"sv:tab:{tab_code}:{cur_page - 1}",
-            noop_cb="sv:noop",
-        )
-        if nav_row:
-            rows.append(nav_row)
+    rows.append([InlineKeyboardButton("❌ بستن", callback_data="sv:close")])
+    return text, InlineKeyboardMarkup(rows)
 
-    rows.append([InlineKeyboardButton("✖️ بستن", callback_data="sv:close")])
+
+def _build_setvoice_list_view(
+    prefs: dict,
+    tab: str,
+    page: int | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """مرحله 2 منوی /setvoice: لیست صفحه‌بندی‌شده اختصاصی یک جنسیت (بدون تب بالای اسامی)"""
+    if not is_multi_voice_mode():
+        return _build_setvoice_home_view(prefs)
+
+    if tab not in ("female", "male") or not get_visible_voices_by_gender(tab):
+        tab = "female" if get_visible_voices_by_gender("female") else "male"
+
+    f_list = get_ordered_visible_voices("female")
+    m_list = get_ordered_visible_voices("male")
+    ordered = f_list if tab == "female" else m_list
+    pages = paginate_voices(ordered)
+
+    selected_slot_key = prefs["female_voice"] if tab == "female" else prefs["male_voice"]
+    if page is None:
+        cur_page = find_voice_page_index(pages, selected_slot_key)
+    else:
+        cur_page = max(0, min(len(pages) - 1, page))
+
+    page_items = pages[cur_page] if pages else []
+    start_num = sum(len(p) for p in pages[:cur_page]) + 1 if page_items else 0
+    end_num = start_num + len(page_items) - 1 if page_items else 0
+
+    slot_voice = get_voice_by_key(selected_slot_key)
+    pop_keys = set(get_top_popular_keys(tab, limit=2))
+    has_pop = bool(pop_keys)
+    has_new = any(is_voice_new(v) for v in ordered)
+
+    legend_parts = []
+    if has_pop:
+        legend_parts.append("🔥 پرطرفدار")
+    if has_new:
+        legend_parts.append("🆕 جدید")
+    legend_line = f"\n<i>{' | '.join(legend_parts)}</i>" if legend_parts else ""
+    range_line = f"\n• نمایش <b>{start_num} تا {end_num}</b> از <b>{len(ordered)}</b> گوینده" if len(pages) > 1 else ""
+
+    text = (
+        f"{gender_emoji(tab)} <b>لیست گوینده‌های {gender_label(tab)} ({len(ordered)} صدا)</b>\n"
+        f"• انتخاب فعلی این دسته: <b>{html.escape(slot_voice['name']) if slot_voice else '—'}</b>"
+        f"{range_line}{legend_line}\n\n"
+        "برای تست هر صدا روی «🎧 نمونه» بزنید و با زدن روی نام گوینده، پیش‌فرض را تغییر دهید."
+    )
+
+    rows: list[list[InlineKeyboardButton]] = []
+    tab_code = "f" if tab == "female" else "m"
+    for v in page_items:
+        mark = "✅ " if v["key"] == selected_slot_key else ""
+        badges = get_voice_badges(v, pop_keys)
+        label = f"{mark}{badges}{voice_display_name(v)}"
+        rows.append([
+            InlineKeyboardButton("🎧 نمونه", callback_data=f"sv:smp:{v['key']}"),
+            InlineKeyboardButton(label, callback_data=f"sv:pick:{v['key']}:{cur_page}"),
+        ])
+
+    nav_row = _build_rtl_pagination_row(
+        pages,
+        cur_page,
+        next_cb=f"sv:list:{tab_code}:{cur_page + 1}",
+        prev_cb=f"sv:list:{tab_code}:{cur_page - 1}",
+        noop_cb="sv:noop",
+    )
+    if nav_row:
+        rows.append(nav_row)
+
+    other_list = m_list if tab == "female" else f_list
+    if other_list:
+        other_code = "m" if tab == "female" else "f"
+        other_lbl = f"👨 لیست آقایان ({len(m_list)})" if tab == "female" else f"👩 لیست خانم‌ها ({len(f_list)})"
+        rows.append([
+            InlineKeyboardButton(other_lbl, callback_data=f"sv:list:{other_code}"),
+            InlineKeyboardButton("↩️ بازگشت", callback_data="sv:home"),
+        ])
+    else:
+        rows.append([InlineKeyboardButton("↩️ بازگشت", callback_data="sv:home")])
+
+    rows.append([InlineKeyboardButton("❌ بستن", callback_data="sv:close")])
     return text, InlineKeyboardMarkup(rows)
 
 
@@ -1479,7 +1609,7 @@ def _build_inline_voice_picker(
     voice_msg_id: int,
     page: int | None = None,
 ) -> InlineKeyboardMarkup:
-    """منوی انتخاب دستی از لیست صداها (صفحه‌بندی هوشمند + ترتیب ۳ لایه درجا زیر ویس)"""
+    """منوی انتخاب دستی از لیست صداها زیر ویس چت (بدون تب بالای اسامی برای حذف خطای دید)"""
     rows: list[list[InlineKeyboardButton]] = []
     f_list = get_ordered_visible_voices("female")
     m_list = get_ordered_visible_voices("male")
@@ -1493,14 +1623,6 @@ def _build_inline_voice_picker(
         cur_page = find_voice_page_index(pages, current_key)
     else:
         cur_page = max(0, min(len(pages) - 1, page))
-
-    if f_list and m_list:
-        f_lbl = f"👩 خانم‌ها ({len(f_list)}) ▾" if tab == "female" else f"👩 خانم‌ها ({len(f_list)})"
-        m_lbl = f"👨 آقایان ({len(m_list)}) ▾" if tab == "male" else f"👨 آقایان ({len(m_list)})"
-        rows.append([
-            InlineKeyboardButton(m_lbl, callback_data="vc:list:m"),
-            InlineKeyboardButton(f_lbl, callback_data="vc:list:f"),
-        ])
 
     pop_keys = set(get_top_popular_keys(tab, limit=2))
     tab_code = "f" if tab == "female" else "m"
@@ -1525,7 +1647,16 @@ def _build_inline_voice_picker(
     if nav_row:
         rows.append(nav_row)
 
-    rows.append([InlineKeyboardButton("↩️ بازگشت", callback_data=f"vc:back:{current_key}")])
+    other_list = m_list if tab == "female" else f_list
+    if other_list:
+        other_code = "m" if tab == "female" else "f"
+        other_lbl = f"👨 لیست آقایان ({len(m_list)})" if tab == "female" else f"👩 لیست خانم‌ها ({len(f_list)})"
+        rows.append([
+            InlineKeyboardButton(other_lbl, callback_data=f"vc:list:{other_code}"),
+            InlineKeyboardButton("↩️ بازگشت", callback_data=f"vc:back:{current_key}"),
+        ])
+    else:
+        rows.append([InlineKeyboardButton("↩️ بازگشت", callback_data=f"vc:back:{current_key}")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -1556,7 +1687,6 @@ async def _send_voice_sample(
     if quick_btn:
         kb_rows.append([quick_btn])
 
-    # دکمه‌های پخش زنجیره‌ای نمونه‌ها بدون نیاز به اسکرول
     if nav_mode in ("sv", "vc"):
         ordered = get_ordered_visible_voices(voice["gender"])
         idx = next((i for i, v in enumerate(ordered) if v["key"] == voice["key"]), -1)
@@ -1741,7 +1871,7 @@ async def setvoice_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     user_id = update.effective_user.id
     _fire_and_forget(register_user(user_id))
     prefs = await get_user_voice_prefs(user_id)
-    text, markup = _build_setvoice_view(prefs)
+    text, markup = _build_setvoice_home_view(prefs)
     await _tg_retry(
         lambda: msg.reply_text(
             text,
@@ -1783,11 +1913,21 @@ async def setvoice_callback_handler(update: Update, context: ContextTypes.DEFAUL
                 pass
         return
 
-    if action == "tab" and len(parts) > 2:
+    if action == "home":
+        prefs = await get_user_voice_prefs(user_id)
+        text, markup = _build_setvoice_home_view(prefs)
+        try:
+            await query.answer()
+            await query.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        except TelegramError:
+            pass
+        return
+
+    if action in ("list", "tab") and len(parts) > 2:
         tab = "female" if parts[2] in ("f", "female") else "male"
         req_page = int(parts[3]) if (len(parts) > 3 and parts[3].isdigit()) else None
         prefs = await get_user_voice_prefs(user_id)
-        text, markup = _build_setvoice_view(prefs, active_tab=tab, page=req_page)
+        text, markup = _build_setvoice_list_view(prefs, tab=tab, page=req_page)
         try:
             await query.answer()
             await query.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
@@ -1798,7 +1938,7 @@ async def setvoice_callback_handler(update: Update, context: ContextTypes.DEFAUL
     if action == "gen" and len(parts) > 2:
         gender = "female" if parts[2] in ("f", "female") else "male"
         prefs, active = await set_user_default_gender(user_id, gender)
-        text, markup = _build_setvoice_view(prefs, active_tab=gender)
+        text, markup = _build_setvoice_home_view(prefs)
         try:
             await query.answer(f"پیش‌فرض روی {gender_label(gender)} ({active['name']}) ثبت شد ✅")
             await query.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
@@ -1810,7 +1950,10 @@ async def setvoice_callback_handler(update: Update, context: ContextTypes.DEFAUL
         stay_page = int(parts[3]) if (len(parts) > 3 and parts[3].isdigit()) else None
         prefs, voice = await set_user_default_voice(user_id, parts[2])
         _fire_and_forget(record_voice_usage(voice["key"]))
-        text, markup = _build_setvoice_view(prefs, active_tab=voice["gender"], page=stay_page)
+        if is_multi_voice_mode():
+            text, markup = _build_setvoice_list_view(prefs, tab=voice["gender"], page=stay_page)
+        else:
+            text, markup = _build_setvoice_home_view(prefs)
         try:
             await query.answer(f"گوینده پیش‌فرض روی «{voice['name']}» ثبت شد ✅")
             await query.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
@@ -2050,16 +2193,18 @@ async def voice_action_callback_handler(update: Update, context: ContextTypes.DE
 
 
 # ==============================================================================
-# بخش ۲: پنل مدیریتی ربات (/admin) — مدیریت، مرتب‌سازی، آمار، کش و بکاپ گوینده‌ها
+# بخش ۲: پنل مدیریتی ربات (/admin) — گوینده‌ها، مرتب‌سازی، موزیک پس‌زمینه و بکاپ
 # ==============================================================================
 async def _render_admin_home() -> tuple[str, InlineKeyboardMarkup]:
-    await ensure_voices_loaded()
+    await asyncio.gather(ensure_voices_loaded(), ensure_music_detect_settings_loaded())
     users_total = await get_users_count()
     f_all = get_voices_by_gender("female")
     m_all = get_voices_by_gender("male")
     hidden_cnt = sum(1 for v in get_voice_catalog() if v.get("hidden"))
     g_def = gender_label(get_global_default_gender())
     ps = get_voice_page_size()
+    bg_on = is_bg_music_detect_enabled()
+    bg_txt = "روشن ✅" if bg_on else "خاموش ❌"
 
     text = (
         f"🛡 <b>پنل مدیریت ربات — {html.escape(BRAND_NAME)}</b>\n\n"
@@ -2068,16 +2213,18 @@ async def _render_admin_home() -> tuple[str, InlineKeyboardMarkup]:
         + (f" (🙈 {hidden_cnt} مخفی)" if hidden_cnt else "")
         + f"\n• صفحه‌بندی کاربران: <b>{ps}</b> گوینده در صفحه (با جذب صفحه تک‌تایی)\n"
         f"• پیش‌فرض کلی کاربران جدید: <b>{g_def}</b>\n"
+        f"• تشخیص موزیک پس‌زمینه ویس‌ها (حالت کافه): <b>{bg_txt}</b>\n"
         f"• دیتابیس: {html.escape(get_storage_status())}\n\n"
         "بخش مورد نظر را انتخاب کنید:"
     )
     markup = InlineKeyboardMarkup([
         [InlineKeyboardButton("🎙 مدیریت و مرتب‌سازی گوینده‌ها", callback_data="adm:vlist:f")],
+        [InlineKeyboardButton(f"🎧 موزیک پس‌زمینه ویس‌ها: {bg_txt}", callback_data="adm:bgmus")],
         [
             InlineKeyboardButton("📢 راهنمای همگانی", callback_data="adm:bcast"),
             InlineKeyboardButton("📊 گزارش سیستم (Debug)", callback_data="adm:debug"),
         ],
-        [InlineKeyboardButton("✖️ بستن پنل", callback_data="adm:close")],
+        [InlineKeyboardButton("❌ بستن پنل", callback_data="adm:close")],
     ])
     return text, markup
 
@@ -2097,7 +2244,7 @@ async def _render_admin_voices_list(tab: str = "female") -> tuple[str, InlineKey
 
     text = (
         "🎙 <b>مدیریت گوینده‌های ربات</b>\n\n"
-        "• ترتیب نمایش به کاربر: <b>۱) ۲ صدای محبوب (🔥) ← ۲) صداهای جدید (🆕) ← ۳) ترتیب دستی شما</b>\n"
+        "• ترتیب نمایش به کاربر: <b>1) 2 صدای محبوب (🔥) ← 2) صداهای جدید (🆕) ← 3) ترتیب دستی شما</b>\n"
         f"• پیش‌فرض کاربران جدید: <b>{gender_label(g_def)}</b> | هر صفحه: <b>{ps} صدا</b>\n"
         "• روی نام هر گوینده بزنید تا ویرایش، تست، مخفی یا به ردیف اول منتقلش کنید:"
     )
@@ -2413,25 +2560,25 @@ async def _prompt_admin_add_step(bot, chat_id: int, state: dict, edit_msg: Messa
 
     if step == "name":
         prompt = (
-            f"➕ <b>افزودن گوینده جدید ({g_lbl}) — مرحله ۱ از ۴</b>\n\n"
+            f"➕ <b>افزودن گوینده جدید ({g_lbl}) — مرحله 1 از 4</b>\n\n"
             "نام گوینده را بنویسید و ارسال کنید (مثلاً: <code>مریم</code> یا <code>کیان</code>):"
         )
     elif step == "style":
         prompt = (
-            f"➕ <b>افزودن «{html.escape(state['name'])}» ({g_lbl}) — مرحله ۲ از ۴</b>\n\n"
+            f"➕ <b>افزودن «{html.escape(state['name'])}» ({g_lbl}) — مرحله 2 از 4</b>\n\n"
             "سبک یا لحن گوینده را بفرستید (مثلاً: <code>صمیمی</code>، <code>رسمی</code>، <code>داستانی</code>، <code>پادکستی</code>)\n"
             "یا اگر سبک خاصی نمی‌خواهید، دکمه رد شدن را بزنید:"
         )
         rows.append([InlineKeyboardButton("⏭ بدون سبک (رد شدن)", callback_data="adm:wskip:style")])
     elif step == "ref":
         prompt = (
-            f"➕ <b>افزودن «{html.escape(state['name'])}» ({g_lbl}) — مرحله ۳ از ۴</b>\n\n"
-            "شناسه ۳۲ کاراکتری Fish Audio (یا <b>کل لینک صفحه صدا در سایت Fish Audio</b>) را بفرستید؛\n"
+            f"➕ <b>افزودن «{html.escape(state['name'])}» ({g_lbl}) — مرحله 3 از 4</b>\n\n"
+            "شناسه 32 کاراکتری Fish Audio (یا <b>کل لینک صفحه صدا در سایت Fish Audio</b>) را بفرستید؛\n"
             "ربات به‌صورت خودکار آیدی صدا را استخراج می‌کند:"
         )
     else:
         prompt = (
-            f"➕ <b>افزودن «{html.escape(state['name'])}» ({g_lbl}) — مرحله ۴ از ۴</b>\n\n"
+            f"➕ <b>افزودن «{html.escape(state['name'])}» ({g_lbl}) — مرحله 4 از 4</b>\n\n"
             "متن نمونه‌ای که می‌خواهید با زدن دکمه «🎧 نمونه» خوانده شود را بفرستید\n"
             "یا برای استفاده از متن پیش‌فرض دکمه زیر را بزنید:"
         )
@@ -2509,6 +2656,20 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             pass
         return
 
+    if action == "bgmus":
+        new_state, saved = await toggle_bg_music_detect()
+        text, markup = await _render_admin_home()
+        toast = (
+            f"تشخیص موزیک پس‌زمینه ویس‌ها {'روشن ✅' if new_state else 'خاموش ❌'} شد"
+            + ("" if saved else " (خطای Redis)")
+        )
+        try:
+            await query.answer(toast)
+            await query.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        except TelegramError:
+            pass
+        return
+
     if action == "debug":
         text = await _build_debug_html()
         markup = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت به پنل مدیریت", callback_data="adm:home")]])
@@ -2555,7 +2716,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
     if action == "preview":
         await ensure_voices_loaded()
         prefs = await get_user_voice_prefs(user_id)
-        text, markup = _build_setvoice_view(prefs)
+        text, markup = _build_setvoice_home_view(prefs)
         try:
             await query.answer("👀 پیش‌نمایش منوی کاربران ارسال شد.")
             await context.bot.send_message(
@@ -2921,7 +3082,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             "ref": (
                 f"🔑 <b>تغییر آیدی Fish Audio برای «{html.escape(v['name'])}»</b>\n"
                 f"آیدی فعلی:\n<code>{html.escape(v.get('reference_id') or 'ندارد')}</code>\n\n"
-                "آیدی ۳۲ کاراکتری جدید یا <b>کل لینک صفحه صدا</b> را بفرستید:"
+                "آیدی 32 کاراکتری جدید یا <b>کل لینک صفحه صدا</b> را بفرستید:"
             ),
         }
         if field not in prompts:
@@ -2961,7 +3122,6 @@ async def _handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     mode = state.get("mode")
 
-    # دریافت فایل بکاپ JSON برای بازیابی کاتالوگ
     if mode == "restore_backup":
         if not msg.document or (msg.document.file_size or 0) > 2 * 1024 * 1024:
             await msg.reply_text("⚠️ لطفاً فایل بکاپ <code>.json</code> را ارسال کنید (یا /cancel بزنید).", parse_mode=ParseMode.HTML)
@@ -2992,7 +3152,7 @@ async def _handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE
         step = state.get("step")
         if step == "name":
             if len(raw) > 30:
-                await msg.reply_text("⚠️ نام گوینده نباید بیشتر از ۳۰ کاراکتر باشد؛ کوتاه‌تر بنویسید:")
+                await msg.reply_text("⚠️ نام گوینده نباید بیشتر از 30 کاراکتر باشد؛ کوتاه‌تر بنویسید:")
                 return
             state["name"] = raw
             state["step"] = "style"
@@ -3009,8 +3169,8 @@ async def _handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE
             model_id = extract_fish_model_id(raw)
             if not model_id:
                 await msg.reply_text(
-                    "⚠️ شناسه ۳۲ کاراکتری Fish Audio در پیام شما پیدا نشد.\n"
-                    "لطفاً کد ۳۲ کاراکتری یا لینک کامل صفحه صدا در سایت Fish Audio را بفرستید (یا /cancel بزنید):"
+                    "⚠️ شناسه 32 کاراکتری Fish Audio در پیام شما پیدا نشد.\n"
+                    "لطفاً کد 32 کاراکتری یا لینک کامل صفحه صدا در سایت Fish Audio را بفرستید (یا /cancel بزنید):"
                 )
                 return
             state["reference_id"] = model_id
@@ -3029,7 +3189,7 @@ async def _handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE
 
         if field == "name":
             if len(raw) > 30:
-                await msg.reply_text("⚠️ نام نباید بیشتر از ۳۰ کاراکتر باشد؛ دوباره ارسال کنید:")
+                await msg.reply_text("⚠️ نام نباید بیشتر از 30 کاراکتر باشد؛ دوباره ارسال کنید:")
                 return
             v, saved = await update_voice_in_catalog(vkey, name=raw)
             notice = "نام گوینده با موفقیت تغییر کرد." if saved else "تغییر انجام شد (خطای Redis)."
@@ -3044,8 +3204,8 @@ async def _handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE
             model_id = extract_fish_model_id(raw)
             if not model_id:
                 await msg.reply_text(
-                    "⚠️ شناسه ۳۲ کاراکتری Fish Audio معتبر نبود.\n"
-                    "لطفاً کد ۳۲ کاراکتری یا لینک کامل صفحه صدا را دوباره بفرستید (یا /cancel بزنید):"
+                    "⚠️ شناسه 32 کاراکتری Fish Audio معتبر نبود.\n"
+                    "لطفاً کد 32 کاراکتری یا لینک کامل صفحه صدا را دوباره بفرستید (یا /cancel بزنید):"
                 )
                 return
             v, saved = await update_voice_in_catalog(vkey, reference_id=model_id)
@@ -3078,7 +3238,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     _fire_and_forget(register_user(user_id))
-    _fire_and_forget(context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING))
+    await ensure_music_detect_settings_loaded()
 
     img_bytes_list: list[bytes] = []
     img_mime = "image/jpeg"
@@ -3105,10 +3265,21 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 logger.warning("خطا در دانلود تصویر پیام ریپلای‌شده: %s", exc)
 
     audio_obj, audio_fname, audio_mime = get_audio_source(msg)
-    current_text = (msg.text or msg.caption or "").strip()
+    video_obj, video_ext, video_too_big = get_video_source(msg)
+    rep_audio_obj, rep_audio_fname, rep_audio_mime = get_audio_source(replied)
+    rep_video_obj, rep_video_ext, rep_video_too_big = get_video_source(replied)
+
+    raw_caption_or_text = (msg.text or msg.caption or "").strip()
+    current_text = raw_caption_or_text
     is_forwarded = getattr(msg, "forward_origin", None) is not None
 
+    # نادیده گرفتن ویدیوهای عادی بدون درخواست صریح موزیک‌یاب تا پهنای باند هدر نرود
+    if video_obj and not is_explicit_voice_music_find_request(raw_caption_or_text):
+        return
+
+    _fire_and_forget(context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING))
     status_message: Message | None = None
+    bg_shazam_task: asyncio.Task | None = None
 
     async def _ensure_status(text: str) -> Message:
         nonlocal status_message
@@ -3121,11 +3292,173 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await _safe_status(status_message, text)
         return status_message
 
+    async def _run_explicit_media_music_find(
+        media_bytes: bytes | None,
+        media_ext: str,
+        duration_hint: int,
+        spoken_text: str,
+        history: deque,
+    ) -> None:
+        if user_id in active_music_search_users:
+            await _ensure_status("⏳ یک موزیک دیگر برای شما در حال جستجو و ارسال است؛ چند لحظه صبر کنید.")
+            return
+
+        if is_private and status_message is not None:
+            await _safe_delete(status_message)
+        else:
+            await _ensure_status("🎧 در حال شناسایی و آماده‌سازی موزیک...")
+
+        active_music_search_users.add(user_id)
+        try:
+            stop_ev = asyncio.Event()
+            draft_ev = asyncio.Event()
+            rec_ind = asyncio.create_task(
+                _live_action_indicator(
+                    context.bot,
+                    chat_id,
+                    stop_ev,
+                    draft_ev,
+                    is_private=is_private,
+                    chat_action=ChatAction.RECORD_VOICE,
+                    draft_label="🎧 در حال شناسایی آهنگ",
+                )
+            )
+            found_req = None
+            try:
+                if media_bytes:
+                    found_req = await recognize_music_from_media_bytes(
+                        media_bytes,
+                        ext=media_ext,
+                        allow_humming=True,
+                        duration_hint=duration_hint,
+                    )
+                if not found_req and spoken_text:
+                    found_req = await recognize_music_from_lyrics(spoken_text)
+            finally:
+                draft_ev.set()
+                stop_ev.set()
+                rec_ind.cancel()
+                try:
+                    await rec_ind
+                except asyncio.CancelledError:
+                    pass
+
+            if not found_req:
+                await _safe_delete(status_message)
+                await msg.reply_text(
+                    "نتونستم آهنگ این صدا رو با اطمینان تشخیص بدم 🎧\n"
+                    "اگر تیکه‌ای از خود آهنگ در حال پخش رو (حدود 5 تا 10 ثانیه) بفرستی یا چند کلمه از شعرش رو بخونی، خیلی دقیق‌تر پیداش می‌کنم.",
+                    reply_to_message_id=msg.message_id,
+                )
+                return
+
+            res = await _deliver_found_music(
+                context.bot,
+                chat_id=chat_id,
+                user_id=user_id,
+                reply_to_id=msg.message_id,
+                req=found_req,
+                is_private=is_private,
+                status_message=status_message,
+            )
+            history.append({"role": "user", "content": current_text or "[تشخیص موزیک با ویس/ویدیو]"})
+            history.append({
+                "role": "assistant",
+                "content": f"[فایل موزیک شناسایی و ارسال شد: {res['title_en']} ({res.get('artist_display') or res.get('artist_en', '')})]",
+            })
+            _fire_and_forget(save_user_history(user_id, list(history)))
+        finally:
+            active_music_search_users.discard(user_id)
+
     try:
+        explicit_media_find = is_explicit_voice_music_find_request(raw_caption_or_text)
+        raw_audio: bytes | None = None
+        audio_ext = ".ogg"
+        audio_dur = int(getattr(audio_obj, "duration", 0) or 0) if audio_obj else 0
+
+        # مسیر 1-الف: درخواست صریح روی ویدیو یا ریپلای روی ویدیو/ویس قبلی
+        if explicit_media_find and (video_obj or rep_video_obj or (rep_audio_obj and not audio_obj)):
+            history = await load_user_history(user_id)
+            if video_obj:
+                if video_too_big:
+                    await msg.reply_text(
+                        "⚠️ حجم این ویدیو بیشتر از 20 مگابایت است؛ لطفاً یک برش کوتاه‌تر یا ویس 10 ثانیه‌ای از آهنگ بفرست.",
+                        reply_to_message_id=msg.message_id,
+                    )
+                    return
+                m_bytes = await download_tg_bytes(video_obj)
+                v_dur = int(getattr(video_obj, "duration", 0) or 0)
+                await _run_explicit_media_music_find(m_bytes, video_ext or ".mp4", v_dur, raw_caption_or_text, history)
+                return
+            if rep_video_obj:
+                if rep_video_too_big:
+                    await msg.reply_text(
+                        "⚠️ حجم ویدیوی ریپلای‌شده بیشتر از 20 مگابایت است؛ لطفاً یک برش کوتاه‌تر یا ویس 10 ثانیه‌ای بفرست.",
+                        reply_to_message_id=msg.message_id,
+                    )
+                    return
+                m_bytes = await download_tg_bytes(rep_video_obj)
+                v_dur = int(getattr(rep_video_obj, "duration", 0) or 0)
+                await _run_explicit_media_music_find(m_bytes, rep_video_ext or ".mp4", v_dur, raw_caption_or_text, history)
+                return
+            if rep_audio_obj:
+                m_bytes = await download_tg_bytes(rep_audio_obj)
+                r_ext = os.path.splitext(rep_audio_fname or "voice.ogg")[1].lower() or ".ogg"
+                r_dur = int(getattr(rep_audio_obj, "duration", 0) or 0)
+                spoken = ""
+                try:
+                    spoken = await transcribe_voice(m_bytes, rep_audio_fname or "voice.ogg", rep_audio_mime or "audio/ogg")
+                except Exception:
+                    pass
+                await _run_explicit_media_music_find(m_bytes, r_ext, r_dur, spoken, history)
+                return
+
+        # پردازش ویس/فایل صوتی پیام فعلی
         if audio_obj:
-            await _ensure_status("🎧 در حال گوش دادن به ویس...")
             raw_audio = await download_tg_bytes(audio_obj)
-            transcribed = await transcribe_voice(raw_audio, audio_fname, audio_mime)
+            audio_ext = os.path.splitext(audio_fname or "voice.ogg")[1].lower() or ".ogg"
+
+            # مسیر 1-ب: ویس همراه با کپشن صریح موزیک‌یاب (مثل «این چه آهنگیه؟»)
+            if explicit_media_find:
+                history = await load_user_history(user_id)
+                spoken = ""
+                try:
+                    spoken = await transcribe_voice(raw_audio, audio_fname, audio_mime)
+                except Exception:
+                    pass
+                await _run_explicit_media_music_find(raw_audio, audio_ext, audio_dur, spoken, history)
+                return
+
+            # مسیر 2 (حالت کافه): شروع اسکن سبک و غیرمسدودکننده Shazam در پس‌زمینه (فقط اگر در /admin روشن باشد)
+            if is_bg_music_detect_enabled() and audio_dur >= MIN_BG_MUSIC_VOICE_SEC:
+                bg_shazam_task = asyncio.create_task(
+                    recognize_music_from_media_bytes(
+                        raw_audio,
+                        ext=audio_ext,
+                        allow_humming=False,
+                        duration_hint=audio_dur,
+                    )
+                )
+
+            await _ensure_status("🎧 در حال گوش دادن به ویس...")
+            transcribed = ""
+            try:
+                transcribed = await transcribe_voice(raw_audio, audio_fname, audio_mime)
+            except Exception as stt_exc:
+                logger.warning("STT failed on audio message: %s", stt_exc)
+
+            # مسیر 1-ج: اگر داخل خود ویس صراحتاً خواست آهنگ را پیدا کنیم یا ویس بدون کلام (موزیک خالص/سوت) بود
+            if is_explicit_voice_music_find_request(transcribed) or (
+                not raw_caption_or_text and is_meaningless_transcription(transcribed)
+            ):
+                if bg_shazam_task:
+                    bg_shazam_task.cancel()
+                    bg_shazam_task = None
+                history = await load_user_history(user_id)
+                current_text = transcribed or raw_caption_or_text
+                await _run_explicit_media_music_find(raw_audio, audio_ext, audio_dur, transcribed, history)
+                return
+
             current_text = f"{current_text}\n{transcribed}".strip() if current_text else transcribed
 
         if not current_text and not img_bytes_list:
@@ -3143,14 +3476,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         ):
             identity_reply = (
                 f"من **مدل هوش مصنوعی اختصاصی ساخته شده توسط {BRAND_NAME}** هستم. ✨\n\n"
-                "می‌تونم در پاسخ به سؤالات، تحلیل تصاویر، جستجو و ارسال عکس و موزیک واقعی، تولید و ویرایش عکس، تولید ویس فارسی و ساخت موزیک اختصاصی کمکت کنم. "
+                "می‌تونم در پاسخ به سؤالات، تحلیل تصاویر، جستجو و ارسال عکس و موزیک واقعی، تشخیص موزیک با ویس، تولید و ویرایش عکس، تولید ویس فارسی و ساخت موزیک اختصاصی کمکت کنم. "
                 "چطور می‌تونم امروز همراهت باشم؟"
             )
             history.append({"role": "user", "content": current_text})
             history.append({"role": "assistant", "content": identity_reply})
             _fire_and_forget(save_user_history(user_id, list(history)))
             last_success_info = "Identity Guard (Instant - 0.01s)"
-            await safe_edit_or_send(status_message, identity_reply, update, add_tts_button=True)
+            sent_msg, has_tts = await safe_edit_or_send(status_message, identity_reply, update, add_tts_button=True)
+            if bg_shazam_task and sent_msg:
+                _fire_and_forget(_attach_bg_music_button(context.bot, sent_msg, msg.message_id, user_id, bg_shazam_task, has_tts))
             return
 
         is_fast_chat = is_simple_casual_message(
@@ -3160,7 +3495,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             is_forwarded=is_forwarded,
         )
 
-        # --- مسیر ویژه: جستجو و ارسال موزیک واقعی (بدون تداخل با ساخت موزیک AI) ---
+        # --- مسیر ویژه: جستجو و ارسال موزیک واقعی (متنی) ---
         if not is_fast_chat and not img_bytes_list and current_text:
             music_input = (
                 f"{replied_text}\n{current_text}".strip()
@@ -3169,6 +3504,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
             music_req = await detect_music_search_request(music_input, list(history))
             if music_req:
+                if bg_shazam_task:
+                    bg_shazam_task.cancel()
+                    bg_shazam_task = None
                 if user_id in active_music_search_users:
                     await _ensure_status("⏳ یک موزیک برای شما در حال جستجو و ارسال است؛ چند لحظه صبر کنید.")
                     return
@@ -3190,7 +3528,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                             a_lbl = opt.get("artist_fa") or opt.get("artist_en") or ""
                             lbl = f"🎵 {t_lbl} — {a_lbl}" if a_lbl else f"🎵 {t_lbl}"
                             rows.append([InlineKeyboardButton(lbl[:60], callback_data=f"ms:pick:{tok}")])
-                        rows.append([InlineKeyboardButton("✖️ بستن", callback_data="ms:close")])
+                        rows.append([InlineKeyboardButton("❌ بستن", callback_data="ms:close")])
                         await _safe_delete(status_message)
                         await _tg_retry(
                             lambda: msg.reply_text(
@@ -3326,7 +3664,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             if not ok:
                 await _ensure_status(
                     f"⚠️ سهمیه روزانه تولید عکس شما ({DAILY_IMAGE_LIMIT} عدد) تمام شده است.\n"
-                    "فردا بعد از ساعت ۰۰:۰۰ به وقت تهران سهمیه شما شارژ می‌شود."
+                    "فردا بعد از ساعت 00:00 به وقت تهران سهمیه شما شارژ می‌شود."
                 )
                 return
             try:
@@ -3356,7 +3694,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             if not ok:
                 await _ensure_status(
                     f"⚠️ سهمیه روزانه پردازش تصویر شما ({DAILY_IMAGE_LIMIT} عدد) تمام شده است.\n"
-                    "فردا بعد از ساعت ۰۰:۰۰ به وقت تهران سهمیه شما شارژ می‌شود."
+                    "فردا بعد از ساعت 00:00 به وقت تهران سهمیه شما شارژ می‌شود."
                 )
                 return
             try:
@@ -3380,7 +3718,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 raise
             return
 
-        # --- مسیر C: تولید ویس فارسی (اولویت ۳ مرحله‌ای + کاتالوگ گوینده‌ها) ---
+        # --- مسیر C: تولید ویس فارسی (اولویت 3 مرحله‌ای + کاتالوگ گوینده‌ها) ---
         if intent == "tts":
             await ensure_voices_loaded()
             if user_id in active_tts_users:
@@ -3439,14 +3777,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             if not ok:
                 await _ensure_status(
                     f"⚠️ سهمیه روزانه ساخت موزیک شما ({DAILY_MUSIC_LIMIT} آهنگ در روز) تمام شده است.\n"
-                    "فردا بعد از ساعت ۰۰:۰۰ به وقت تهران سهمیه شما دوباره شارژ می‌شود."
+                    "فردا بعد از ساعت 00:00 به وقت تهران سهمیه شما دوباره شارژ می‌شود."
                 )
                 return
 
             active_music_users.add(user_id)
             try:
                 _fire_and_forget(context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.RECORD_VOICE))
-                await _ensure_status("🎵 در حال ساخت موزیک اختصاصی (حدود ۳۰ تا ۹۰ ثانیه زمان می‌برد)...")
+                await _ensure_status("🎵 در حال ساخت موزیک اختصاصی (حدود 30 تا 90 ثانیه زمان می‌برد)...")
                 music_bytes, ext, _, engine_info = await generate_music(
                     payload, route["music_style"], route["lyrics"]
                 )
@@ -3564,9 +3902,24 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 except asyncio.CancelledError:
                     pass
 
-        await safe_edit_or_send(status_message, reply, update, add_tts_button=True)
+        sent_msg, has_tts = await safe_edit_or_send(status_message, reply, update, add_tts_button=True)
+
+        # حالت کافه: افزودن دکمه ظریف موزیک پس‌زمینه زیر پاسخ بدون ایجاد تأخیر در چت
+        if bg_shazam_task and sent_msg:
+            _fire_and_forget(
+                _attach_bg_music_button(
+                    context.bot,
+                    sent_msg,
+                    msg.message_id,
+                    user_id,
+                    bg_shazam_task,
+                    has_tts,
+                )
+            )
 
     except Exception as exc:
+        if bg_shazam_task and not bg_shazam_task.done():
+            bg_shazam_task.cancel()
         logger.exception("خطای پیش‌بینی‌نشده در پردازش پیام: %s", exc)
         await safe_edit_or_send(
             status_message,
@@ -3612,6 +3965,8 @@ def main() -> None:
             | filters.Document.ALL
             | filters.VOICE
             | filters.AUDIO
+            | filters.VIDEO
+            | filters.VIDEO_NOTE
         )
         & ~filters.COMMAND
     )
