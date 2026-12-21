@@ -9,14 +9,13 @@ import time
 import httpx
 from gradio_client import Client
 
-from config import BRAND_NAME, GROQ_ROUTER_MODEL, PROVIDERS, clean_env, groq_client
+from config import BOT_USERNAME, BRAND_NAME, GROQ_ROUTER_MODEL, PROVIDERS, clean_env, groq_client
 
 logger = logging.getLogger(__name__)
 
 COOLDOWN_SECONDS = 3600
 ATTEMPT_TIMEOUT = 110
 AUDIO_EXTS = (".wav", ".mp3", ".flac", ".ogg", ".m4a")
-BOT_USERNAME = "@AIOctabot"
 
 
 class _SpaceUnavailableError(RuntimeError):
