@@ -58,6 +58,7 @@ def build_model_list(env_var: str, defaults: list[str]) -> list[str]:
 
 TELEGRAM_BOT_TOKEN = clean_env("TELEGRAM_BOT_TOKEN")
 BRAND_NAME = clean_env("BRAND_NAME", "استودیو اکتا")
+BOT_USERNAME = clean_env("BOT_USERNAME", "@AIOctabot")
 BRAND_BIO = clean_env("BRAND_BIO", "تخصصی در زمینه طراحی سایت، برندینگ و طراحی گرافیک")
 ADMIN_USER_ID = safe_int("ADMIN_USER_ID", 0)
 
