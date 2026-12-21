@@ -13,6 +13,7 @@ from urllib.parse import quote_plus, unquote
 import httpx
 
 from config import (
+    BOT_USERNAME,
     GROQ_ROUTER_MODEL,
     PROVIDERS,
     clean_api_key_list,
@@ -27,7 +28,6 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-BOT_USERNAME = clean_env("BOT_USERNAME", "@AIOctabot")
 SERPER_API_KEYS = clean_api_key_list("SERPER_API_KEYS", "SERPER_API_KEY")
 UPSTASH_REDIS_REST_URL = clean_env("UPSTASH_REDIS_REST_URL")
 UPSTASH_REDIS_REST_TOKEN = clean_env("UPSTASH_REDIS_REST_TOKEN")
