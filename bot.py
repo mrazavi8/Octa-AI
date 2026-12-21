@@ -33,6 +33,7 @@ from telegram.ext import (
 from config import (
     ADMIN_USER_ID,
     BLAZE_API_KEY,
+    BOT_USERNAME,
     BRAND_NAME,
     CLOUDFLARE_ACCOUNT_ID,
     CLOUDFLARE_API_TOKEN,
@@ -57,6 +58,7 @@ from services.image_search import get_image_search_status, search_and_download_i
 from services.media import edit_image, generate_image
 from services.music import generate_music, get_music_pool_status
 from services.music_recognize import (
+    download_social_media_content,
     ensure_music_detect_settings_loaded,
     extract_social_media_url,
     get_last_music_recognize_error,
@@ -64,6 +66,8 @@ from services.music_recognize import (
     is_bg_music_detect_enabled,
     is_explicit_voice_music_find_request,
     is_meaningless_transcription,
+    is_pure_download_reply_command,
+    is_social_download_only_request,
     recognize_music_from_lyrics,
     recognize_music_from_media_bytes,
     recognize_music_from_social_url,
@@ -157,7 +161,6 @@ NON_RETRY_STREAM_ERRORS = (
     asyncio.TimeoutError,
 )
 
-BOT_USERNAME = "@AIOctabot"
 DRAFT_STREAM_INTERVAL = 0.25
 MODEL_COOLDOWN_SECONDS = 900
 AUTH_COOLDOWN_SECONDS = 3600
@@ -217,6 +220,7 @@ last_success_info: str = "هنوز پاسخ موفقی ثبت نشده است."
 
 active_music_users: set[int] = set()
 active_music_search_users: set[int] = set()
+active_social_dl_users: set[int] = set()
 music_search_pick_cache: dict[str, dict] = {}
 tts_reply_cache: dict[tuple[int, int], str] = {}
 active_tts_users: set[int] = set()
@@ -796,8 +800,9 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"من دستیار هوش مصنوعی چندرسانه‌ای <b>{html.escape(BRAND_NAME)}</b> هستم.\n\n"
         "کارهایی که می‌تونی همین الان از من بخوای:\n"
         "• 💬 <b>گفت‌وگو و تحلیل تصویر:</b> هر سؤال متنی، پیام فورواردی یا عکسی بفرست.\n"
+        "• 📥 <b>دانلود از اینستاگرام و شبکه‌های اجتماعی:</b> فقط لینک ریلز، پست، تیک‌تاک یا شورتس رو بفرست تا برات دانلود کنم (اگه آهنگ داشته باشه، دکمه دانلود موزیکش هم زیرش میاد!).\n"
         "• 🔎 <b>جستجو و ارسال عکس واقعی:</b> عکس هر محصول، برند یا مدلی رو بخوای از گوگل برات پیدا می‌کنم و می‌فرستم.\n"
-        "• 🎧 <b>جستجو و تشخیص موزیک:</b> اسم آهنگ رو بگو یا تیکه‌ای از آهنگ، ویدیو یا لینک ریلز بفرست تا موزیک کاملش رو برات بفرستم.\n"
+        "• 🎧 <b>جستجو و تشخیص موزیک:</b> اسم آهنگ رو بگو یا روی لینک/ویدیو ریپلای کن و بگو «آهنگشو بفرست» تا موزیک کاملش رو برات بفرستم.\n"
         "• 🎤 <b>درک ویس:</b> ویس بفرست تا بفهمم و جواب بدم (حتی با ریپلای ویس روی عکس!).\n"
         "• 🎨 <b>ساخت و ادیت عکس:</b> بگو چی طراحی کنم یا روی عکست ریپلای کن و تغییرش رو بگو.\n"
         "• 🔊 <b>تولید ویس فارسی:</b> بنویس «این متنو برام بخون» یا دکمه زیر پیام‌ها رو بزن (انتخاب گوینده: /setvoice).\n"
@@ -1174,7 +1179,7 @@ async def _voice_recording_indicator(
 
 
 # ==============================================================================
-# بخش 0: ارسال موزیک واقعی + تشخیص موزیک پس‌زمینه (حالت کافه)
+# بخش 0: ارسال موزیک واقعی + دکمه موزیک زیر محتوای سوشال + حالت کافه
 # ==============================================================================
 async def _deliver_found_music(
     bot,
@@ -1314,6 +1319,56 @@ async def _attach_bg_music_button(
         )
     except TelegramError:
         pass
+
+
+async def _attach_social_music_button(
+    bot,
+    sent_msg: Message,
+    media_bytes: bytes,
+    media_ext: str,
+    duration_hint: int,
+    fallback_meta: dict | None,
+    user_id: int,
+) -> None:
+    """تشخیص بی‌صدای موزیک روی محتوای دانلودشده سوشال و افزودن دکمه شیشه‌ای زیر آن در صورت وجود موزیک"""
+    found_req = None
+    try:
+        found_req = await recognize_music_from_media_bytes(
+            media_bytes,
+            ext=media_ext,
+            allow_humming=True,
+            duration_hint=duration_hint,
+        )
+    except Exception as exc:
+        logger.warning("Social media music detect failed: %s", exc)
+
+    if not found_req and fallback_meta:
+        found_req = fallback_meta
+
+    if not found_req or not found_req.get("song_title_en"):
+        return
+
+    if len(music_search_pick_cache) > 200:
+        music_search_pick_cache.clear()
+    tok = f"sm_{user_id % 10000}_{int(time.time() * 1000) % 1_000_000}"
+    music_search_pick_cache[tok] = {
+        **found_req,
+        "orig_msg_id": sent_msg.message_id,
+        "keep_msg": True,
+    }
+
+    title_lbl = (found_req.get("song_title_fa") or found_req["song_title_en"])[:24]
+    btn_text = f"🎵 دانلود موزیک این ویدیو · {title_lbl}"
+    try:
+        await bot.edit_message_reply_markup(
+            chat_id=sent_msg.chat_id,
+            message_id=sent_msg.message_id,
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(btn_text[:60], callback_data=f"ms:pick:{tok}")]
+            ]),
+        )
+    except TelegramError as exc:
+        logger.warning("Failed to attach social music button: %s", exc)
 
 
 async def music_search_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3426,22 +3481,163 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         finally:
             active_music_search_users.discard(user_id)
 
+    async def _run_social_media_download(social_url: str, history: deque) -> None:
+        nonlocal status_message
+        global last_success_info
+        if user_id in active_social_dl_users:
+            await _ensure_status("⏳ یک لینک دیگر برای شما در حال دانلود است؛ چند لحظه صبر کنید.")
+            return
+
+        if is_private and status_message is not None:
+            await _safe_delete(status_message)
+            status_message = None
+        elif not is_private:
+            await _ensure_status("📥 در حال دانلود محتوای لینک...")
+
+        active_social_dl_users.add(user_id)
+        try:
+            stop_ev = asyncio.Event()
+            draft_ev = asyncio.Event()
+            dl_ind = asyncio.create_task(
+                _live_action_indicator(
+                    context.bot,
+                    chat_id,
+                    stop_ev,
+                    draft_ev,
+                    is_private=is_private,
+                    chat_action=ChatAction.UPLOAD_VIDEO,
+                    draft_label="📥 در حال دانلود محتوای لینک",
+                )
+            )
+            content = None
+            try:
+                content, _ = await download_social_media_content(social_url, prefer_audio=False)
+            finally:
+                draft_ev.set()
+                stop_ev.set()
+                dl_ind.cancel()
+                try:
+                    await dl_ind
+                except asyncio.CancelledError:
+                    pass
+
+            if not content or not content.get("bytes"):
+                await _safe_delete(status_message)
+                await msg.reply_text(
+                    "نتونستم محتوای این لینک رو مستقیم دانلود کنم (ممکنه صفحه خصوصی باشه یا لینک محدودیت دسترسی داشته باشه) 📥\n"
+                    "اگر دنبال آهنگش هستی، خود ویدیو یا ۵ تا ۱۰ ثانیه از صداش رو بفرست تا موزیکش رو برات پیدا کنم.",
+                    reply_to_message_id=msg.message_id,
+                )
+                return
+
+            m_bytes = content["bytes"]
+            m_ext = content.get("ext") or ".mp4"
+            m_type = content.get("media_type") or "video"
+            dur_hint = int(content.get("duration") or 0)
+            fallback_meta = content.get("fallback_meta")
+            source_name = content.get("source") or "Social"
+
+            if m_type == "photo":
+                caption = f"🖼 <b>محتوای لینک دانلود شد</b>\n🤖 {BOT_USERNAME}"
+                sent_media = await _tg_retry(
+                    lambda: msg.reply_photo(
+                        photo=io.BytesIO(m_bytes),
+                        caption=caption,
+                        parse_mode=ParseMode.HTML,
+                        reply_to_message_id=msg.message_id,
+                        write_timeout=90,
+                        read_timeout=60,
+                    ),
+                    retries=3,
+                )
+            elif m_type == "audio":
+                caption = f"🎧 <b>فایل صوتی لینک دانلود شد</b>\n🤖 {BOT_USERNAME}"
+                sent_media = await _tg_retry(
+                    lambda: msg.reply_audio(
+                        audio=io.BytesIO(m_bytes),
+                        filename=f"octa_audio{m_ext}",
+                        caption=caption,
+                        parse_mode=ParseMode.HTML,
+                        reply_to_message_id=msg.message_id,
+                        write_timeout=120,
+                        read_timeout=60,
+                    ),
+                    retries=3,
+                )
+            else:
+                caption = f"🎬 <b>ویدیوی لینک دانلود شد</b>\n🤖 {BOT_USERNAME}"
+                try:
+                    sent_media = await _tg_retry(
+                        lambda: msg.reply_video(
+                            video=io.BytesIO(m_bytes),
+                            filename=f"octa_video{m_ext}",
+                            supports_streaming=True,
+                            duration=dur_hint or None,
+                            caption=caption,
+                            parse_mode=ParseMode.HTML,
+                            reply_to_message_id=msg.message_id,
+                            write_timeout=120,
+                            read_timeout=60,
+                        ),
+                        retries=3,
+                    )
+                except BadRequest:
+                    sent_media = await _tg_retry(
+                        lambda: msg.reply_document(
+                            document=io.BytesIO(m_bytes),
+                            filename=f"octa_video{m_ext}",
+                            caption=caption,
+                            parse_mode=ParseMode.HTML,
+                            reply_to_message_id=msg.message_id,
+                            write_timeout=120,
+                            read_timeout=60,
+                        ),
+                        retries=3,
+                    )
+
+            await _safe_delete(status_message)
+            last_success_info = f"Social Download ({source_name} | {m_type})"
+
+            history.append({"role": "user", "content": current_text or f"[لینک شبکه اجتماعی: {social_url}]"})
+            history.append({"role": "assistant", "content": f"[محتوای لینک دانلود و ارسال شد: {social_url}]"})
+            _fire_and_forget(save_user_history(user_id, list(history)))
+
+            # اگر محتوا ویدیو یا صوت بود، در پس‌زمینه موزیکش را بررسی کن و در صورت وجود، دکمه شیشه‌ای اضافه کن
+            if m_type != "photo" and sent_media:
+                _fire_and_forget(
+                    _attach_social_music_button(
+                        context.bot,
+                        sent_media,
+                        m_bytes,
+                        m_ext,
+                        dur_hint,
+                        fallback_meta,
+                        user_id,
+                    )
+                )
+        finally:
+            active_social_dl_users.discard(user_id)
+
     try:
         explicit_media_find = is_explicit_voice_music_find_request(raw_caption_or_text)
         social_url = extract_social_media_url(raw_caption_or_text) or (
             extract_social_media_url(replied_text) if replied_text else None
         )
+        social_dl_url = is_social_download_only_request(raw_caption_or_text)
+        if not social_dl_url and replied_text and is_pure_download_reply_command(raw_caption_or_text):
+            social_dl_url = extract_social_media_url(replied_text)
+
         raw_audio: bytes | None = None
         audio_ext = ".ogg"
         audio_dur = int(getattr(audio_obj, "duration", 0) or 0) if audio_obj else 0
 
-        # مسیر 1-الف: درخواست صریح روی لینک شبکه اجتماعی (ریلز اینستاگرام، تیک‌تاک، شورتس، ایکس)
+        # مسیر 1-الف: درخواست صریح آهنگ روی لینک شبکه اجتماعی (ارسال هم‌زمان یا ریپلای روی لینک)
         if explicit_media_find and social_url and not audio_obj and not video_obj:
             history = await load_user_history(user_id)
             await _run_social_link_music_find(social_url, history)
             return
 
-        # مسیر 1-ب: درخواست صریح روی ویدیو یا ریپلای روی ویدیو/ویس قبلی
+        # مسیر 1-ب: درخواست صریح آهنگ روی ویدیو یا ریپلای روی ویدیو/ویس قبلی
         if explicit_media_find and (video_obj or rep_video_obj or (rep_audio_obj and not audio_obj)):
             history = await load_user_history(user_id)
             if video_obj:
@@ -3477,6 +3673,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     pass
                 await _run_explicit_media_music_find(m_bytes, r_ext, r_dur, spoken, history)
                 return
+
+        # مسیر 1-ج: ارسال صرفاً لینک شبکه اجتماعی (یا ریپلای «دانلودش کن») ← دانلود محتوا + دکمه شیشه‌ای موزیک
+        if social_dl_url and not audio_obj and not video_obj and not img_bytes_list:
+            history = await load_user_history(user_id)
+            await _run_social_media_download(social_dl_url, history)
+            return
 
         # پردازش ویس/فایل صوتی پیام فعلی
         if audio_obj:
@@ -3547,7 +3749,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         ):
             identity_reply = (
                 f"من **مدل هوش مصنوعی اختصاصی ساخته شده توسط {BRAND_NAME}** هستم. ✨\n\n"
-                "می‌تونم در پاسخ به سؤالات، تحلیل تصاویر، جستجو و ارسال عکس و موزیک واقعی، تشخیص موزیک با ویس و لینک ریلز، تولید و ویرایش عکس، تولید ویس فارسی و ساخت موزیک اختصاصی کمکت کنم. "
+                "می‌تونم در پاسخ به سؤالات، تحلیل تصاویر، دانلود از اینستاگرام و شبکه‌های اجتماعی، جستجو و ارسال عکس و موزیک واقعی، تشخیص موزیک با ویس و لینک ریلز، تولید و ویرایش عکس، تولید ویس فارسی و ساخت موزیک اختصاصی کمکت کنم. "
                 "چطور می‌تونم امروز همراهت باشم؟"
             )
             history.append({"role": "user", "content": current_text})
@@ -3567,7 +3769,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         )
 
         # --- مسیر ویژه: جستجو و ارسال موزیک واقعی (متنی) ---
-        if not is_fast_chat and not img_bytes_list and current_text:
+        if not is_fast_chat and not img_bytes_list and current_text and not extract_social_media_url(current_text):
             music_input = (
                 f"{replied_text}\n{current_text}".strip()
                 if (replied_text and len(current_text) <= 40)
