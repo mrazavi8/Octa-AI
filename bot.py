@@ -84,6 +84,15 @@ from services.music_search import (
     save_cached_music_entry,
 )
 from services.router import route_intent
+from services.social_worker import (
+    extract_social_url as worker_extract_social_url,
+    handle_social_callback,
+    handle_social_link_message,
+    handle_worker_status_command,
+    has_music_intent as worker_has_music_intent,
+    is_worker_configured,
+    resolve_url_from_reply_message,
+)
 from services.storage import (
     check_and_increment_quota,
     clear_user_history,
@@ -148,6 +157,8 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 NON_RETRY_STREAM_ERRORS = (
@@ -860,6 +871,7 @@ async def _build_debug_html() -> str:
     provider_summary = "\n".join(lines) if lines else "هیچ سرویسی فعال نیست"
     cf_status = "✅ فعال" if (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN) else "❌ غیرفعال"
     blaze_status = f"✅ فعال [{mask_key(BLAZE_API_KEY)}]" if BLAZE_API_KEY else "⚪ تنظیم نشده"
+    worker_status = "✅ متصل (Octa-Downloader Worker)" if is_worker_configured() else "⚪ غیرفعال (حالت محلی)"
     hf_status = get_music_pool_status()
     tts_status = get_tts_pool_status()
     tts_err = get_last_tts_error()
@@ -888,6 +900,7 @@ async def _build_debug_html() -> str:
         f"• اولویت تخصصی (Pro): <code>{html.escape(CHAT_PROVIDER_ORDER)}</code>\n"
         f"• اولویت احوالپرسی (Fast): <code>{html.escape(FAST_CHAT_PROVIDER_ORDER)}</code>\n\n"
         f"<b>سرویس‌های چندرسانه‌ای:</b>\n"
+        f"• Social Downloader Worker: {worker_status}\n"
         f"• Cloudflare Image/Edit: {cf_status}\n"
         f"• BlazeAPI Failover: {blaze_status}\n"
         f"• Google Image Search: {html.escape(img_search_status)}\n"
@@ -921,6 +934,17 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             reply_to_message_id=update.message.message_id,
         )
     )
+
+
+async def worker_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if ADMIN_USER_ID and update.effective_user.id != ADMIN_USER_ID:
+        await update.message.reply_text(
+            "⛔ این دستور فقط برای مدیر ربات فعال است.",
+            reply_to_message_id=update.message.message_id,
+        )
+        return
+
+    await handle_worker_status_command(update, context)
 
 
 def _extract_broadcast_text_and_entities(msg: Message) -> tuple[str, list[MessageEntity]]:
@@ -3619,21 +3643,56 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             active_social_dl_users.discard(user_id)
 
     try:
+        worker_enabled = is_worker_configured()
         explicit_media_find = is_explicit_voice_music_find_request(raw_caption_or_text)
-        social_url = extract_social_media_url(raw_caption_or_text) or (
-            extract_social_media_url(replied_text) if replied_text else None
+        worker_direct_url = worker_extract_social_url(raw_caption_or_text) if worker_enabled else None
+        worker_replied_url = (
+            await resolve_url_from_reply_message(replied) if (worker_enabled and replied) else None
         )
+
+        social_url = (
+            worker_direct_url
+            or extract_social_media_url(raw_caption_or_text)
+            or worker_replied_url
+            or (extract_social_media_url(replied_text) if replied_text else None)
+        )
+
         social_dl_url = is_social_download_only_request(raw_caption_or_text)
-        if not social_dl_url and replied_text and is_pure_download_reply_command(raw_caption_or_text):
-            social_dl_url = extract_social_media_url(replied_text)
+        if not social_dl_url and worker_direct_url:
+            rest_after_url = raw_caption_or_text.replace(worker_direct_url, "").strip()
+            if not rest_after_url or is_pure_download_reply_command(rest_after_url):
+                social_dl_url = worker_direct_url
+        if not social_dl_url and replied and is_pure_download_reply_command(raw_caption_or_text):
+            social_dl_url = worker_replied_url or (
+                extract_social_media_url(replied_text) if replied_text else None
+            )
 
         raw_audio: bytes | None = None
         audio_ext = ".ogg"
         audio_dur = int(getattr(audio_obj, "duration", 0) or 0) if audio_obj else 0
 
-        # مسیر 1-الف: درخواست صریح آهنگ روی لینک شبکه اجتماعی (ارسال هم‌زمان یا ریپلای روی لینک)
-        if explicit_media_find and social_url and not audio_obj and not video_obj:
+        # مسیر 1-الف: درخواست صریح آهنگ روی لینک شبکه اجتماعی یا ریپلای روی ویدیو/پست دانلودشده
+        want_worker_music = explicit_media_find or (
+            worker_enabled and worker_has_music_intent(raw_caption_or_text)
+        )
+        if want_worker_music and social_url and not audio_obj and not video_obj:
             history = await load_user_history(user_id)
+            if worker_enabled:
+                if user_id in active_music_search_users:
+                    await _ensure_status("⏳ یک موزیک دیگر برای شما در حال جستجو و ارسال است؛ چند لحظه صبر کنید.")
+                    return
+                active_music_search_users.add(user_id)
+                try:
+                    await handle_social_link_message(
+                        update, context, social_url, want_music_directly=True
+                    )
+                    last_success_info = "Social Worker Music Recognition (Octa-Downloader)"
+                    history.append({"role": "user", "content": current_text or f"[تشخیص موزیک از لینک: {social_url}]"})
+                    history.append({"role": "assistant", "content": f"[درخواست تشخیص موزیک برای لینک پردازش شد: {social_url}]"})
+                    _fire_and_forget(save_user_history(user_id, list(history)))
+                finally:
+                    active_music_search_users.discard(user_id)
+                return
             await _run_social_link_music_find(social_url, history)
             return
 
@@ -3654,7 +3713,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             if rep_video_obj:
                 if rep_video_too_big:
                     await msg.reply_text(
-                        "⚠️ حجم ویدیوی ریپلای‌شده بیشتر از 20 مگابایت است؛ لطفاً یک برش کوتاه‌تر یا ویس 10 ثانیه‌ای بفرست.",
+                        "⚠️ حجم ویدیوی ریپلای‌شده بیشتر از 20 مگابایت است؛ لطفاً یک برش کوتاه‌تر یا ویس 10 ثانیه‌ای از آهنگ بفرست.",
                         reply_to_message_id=msg.message_id,
                     )
                     return
@@ -3674,9 +3733,25 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 await _run_explicit_media_music_find(m_bytes, r_ext, r_dur, spoken, history)
                 return
 
-        # مسیر 1-ج: ارسال صرفاً لینک شبکه اجتماعی (یا ریپلای «دانلودش کن») ← دانلود محتوا + دکمه شیشه‌ای موزیک
+        # مسیر 1-ج: ارسال صرفاً لینک شبکه اجتماعی (یا ریپلای «دانلودش کن») ← اتصال به سرور Octa-Downloader (یا حالت محلی)
         if social_dl_url and not audio_obj and not video_obj and not img_bytes_list:
             history = await load_user_history(user_id)
+            if worker_enabled:
+                if user_id in active_social_dl_users:
+                    await _ensure_status("⏳ یک لینک دیگر برای شما در حال دانلود است؛ چند لحظه صبر کنید.")
+                    return
+                active_social_dl_users.add(user_id)
+                try:
+                    await handle_social_link_message(
+                        update, context, social_dl_url, want_music_directly=False
+                    )
+                    last_success_info = "Social Worker Download (Octa-Downloader)"
+                    history.append({"role": "user", "content": current_text or f"[لینک شبکه اجتماعی: {social_dl_url}]"})
+                    history.append({"role": "assistant", "content": f"[محتوای لینک دانلود و ارسال شد: {social_dl_url}]"})
+                    _fire_and_forget(save_user_history(user_id, list(history)))
+                finally:
+                    active_social_dl_users.discard(user_id)
+                return
             await _run_social_media_download(social_dl_url, history)
             return
 
@@ -3718,6 +3793,24 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     bg_shazam_task = None
                 history = await load_user_history(user_id)
                 current_text = transcribed
+                if worker_enabled:
+                    await _safe_delete(status_message)
+                    status_message = None
+                    if user_id in active_music_search_users:
+                        await _ensure_status("⏳ یک موزیک دیگر برای شما در حال جستجو و ارسال است؛ چند لحظه صبر کنید.")
+                        return
+                    active_music_search_users.add(user_id)
+                    try:
+                        await handle_social_link_message(
+                            update, context, social_url, want_music_directly=True
+                        )
+                        last_success_info = "Social Worker Music Recognition (Voice Reply)"
+                        history.append({"role": "user", "content": current_text or f"[تشخیص موزیک از لینک: {social_url}]"})
+                        history.append({"role": "assistant", "content": f"[درخواست تشخیص موزیک برای لینک پردازش شد: {social_url}]"})
+                        _fire_and_forget(save_user_history(user_id, list(history)))
+                    finally:
+                        active_music_search_users.discard(user_id)
+                    return
                 await _run_social_link_music_find(social_url, history)
                 return
 
@@ -3769,7 +3862,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         )
 
         # --- مسیر ویژه: جستجو و ارسال موزیک واقعی (متنی) ---
-        if not is_fast_chat and not img_bytes_list and current_text and not extract_social_media_url(current_text):
+        if (
+            not is_fast_chat
+            and not img_bytes_list
+            and current_text
+            and not extract_social_media_url(current_text)
+            and not worker_extract_social_url(current_text)
+        ):
             music_input = (
                 f"{replied_text}\n{current_text}".strip()
                 if (replied_text and len(current_text) <= 40)
@@ -4219,6 +4318,7 @@ def main() -> None:
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("reset", reset_command))
     app.add_handler(CommandHandler("debug", debug_command))
+    app.add_handler(CommandHandler("worker", worker_command))
     app.add_handler(CommandHandler(["broadcast", "brodcast"], broadcast_command))
     app.add_handler(CommandHandler(["setvoice", "speaker", "setvc"], setvoice_command))
     app.add_handler(CommandHandler(["admin", "panel", "adminvoices"], admin_command))
@@ -4228,6 +4328,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(voice_action_callback_handler, pattern="^vc:"))
     app.add_handler(CallbackQueryHandler(admin_callback_handler, pattern="^adm:"))
     app.add_handler(CallbackQueryHandler(music_search_callback_handler, pattern="^ms:"))
+    app.add_handler(CallbackQueryHandler(handle_social_callback, pattern=r"^soc_(rec|cap):"))
 
     supported_filters = (
         (
