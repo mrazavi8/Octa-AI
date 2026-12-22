@@ -1,7 +1,8 @@
 """
 ماژول کلاینت اتصال @AIOctabot به میکروسرویس Octa-Downloader (Worker API).
 
-نسخه کامل ارتقایافته:
+نسخه کامل ارتقایافته و اصلاح‌شده:
+- رفع قطعی خطای Failed to get http url content با Fallback آپلود مستقیم فایل (Multipart تا ۵۰ مگابایت)
 - کارت پیشرفت زنده (دانلود، ادغام کیفیت، آپلود به تلگرام) با polling از /api/job/{job_id}
 - دکمه «❌ لغو عملیات» (soc_cancel:) با توقف آنی روی سرور دانلودر و کلاینت
 - پشتیبانی از کیفیت پیش‌فرض 480p و دکمه «✨ دریافت با کیفیت بالاتر» (soc_hd: → 1080p/720p) با کش مجزا
@@ -21,7 +22,7 @@ import os
 import re
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 from telegram import (
@@ -119,7 +120,6 @@ def _mark_job_cancelled(job_id: str) -> None:
         return
     now = time.time()
     _cancelled_jobs[job_id] = now
-    # پاکسازی شناسه Jobهای قدیمی‌تر از ۱۰ دقیقه
     for k in list(_cancelled_jobs.keys()):
         if now - _cancelled_jobs[k] > 600:
             _cancelled_jobs.pop(k, None)
@@ -396,7 +396,12 @@ async def _poll_worker_progress(
             if job_obj.get("cancelled") or stage in ("cancelled", "done", "error"):
                 break
             card_text = str(data.get("card_text") or "").strip()
-            if card_text and card_text != last_text and not stop_event.is_set() and not _is_job_cancelled(job_id):
+            if (
+                card_text
+                and card_text != last_text
+                and not stop_event.is_set()
+                and not _is_job_cancelled(job_id)
+            ):
                 await _safe_edit(status_msg, card_text, reply_markup=cancel_kb)
                 last_text = card_text
         except Exception:
@@ -508,7 +513,7 @@ def _extract_slides_file_ids_from_rich_json(msg: Dict[str, Any]) -> List[Dict[st
 
 
 # =========================================================
-# ۵. ارسال رسانه (تکی، اسلایدر بومی sendRichMessage، آلبوم و کانال پل)
+# ۵. ارسال رسانه (تکی، آپلود مستقیم بایت‌ها، اسلایدر بومی، آلبوم و کانال پل)
 # =========================================================
 
 async def _send_rich_slideshow_api(
@@ -705,6 +710,91 @@ async def _send_single_from_ref(
         return True, fid, ""
     except TelegramError as exc:
         return False, "", str(exc)
+
+
+async def _send_single_via_bytes_fallback(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    media_type: str,
+    download_url: str,
+    caption: str,
+    reply_markup: Optional[InlineKeyboardMarkup],
+    reply_to_id: Optional[int],
+    width: int = 0,
+    height: int = 0,
+    duration: int = 0,
+    job_id: str = "",
+) -> Tuple[bool, str, str]:
+    """
+    پشتیبان قطعی برای خطای Failed to get http url content:
+    فایل را از temp_url سرور دانلودر دریافت کرده و مستقیماً به‌صورت Multipart به تلگرام آپلود می‌کند (تا ۵۰ مگابایت).
+    """
+    if not download_url or not download_url.startswith(("http://", "https://")):
+        return False, "", "آدرس دانلود فایل موقت نامعتبر است (PUBLIC_BASE_URL را بررسی کنید)."
+
+    if _is_job_cancelled(job_id):
+        return False, "", "CANCELLED"
+
+    try:
+        resp = await _get_http().get(
+            download_url,
+            follow_redirects=True,
+            timeout=httpx.Timeout(120.0, connect=15.0),
+        )
+        if resp.status_code != 200:
+            return False, "", f"دریافت فایل از سرور دانلودر ناموفق بود (HTTP {resp.status_code})."
+
+        file_bytes = resp.content
+        if len(file_bytes) < 1024:
+            return False, "", "فایل دریافتی از سرور دانلودر خالی یا خراب بود."
+
+        max_tg = 10 * 1024 * 1024 if media_type == "photo" else 50 * 1024 * 1024
+        if len(file_bytes) > max_tg:
+            return False, "", "حجم فایل بیش از سقف مجاز ۵۰ مگابایت تلگرام است."
+
+        if _is_job_cancelled(job_id):
+            return False, "", "CANCELLED"
+
+        if media_type == "photo":
+            msg = await context.bot.send_photo(
+                chat_id=chat_id,
+                photo=file_bytes,
+                filename="octa_photo.jpg",
+                caption=caption[:1024],
+                reply_markup=reply_markup,
+                reply_to_message_id=reply_to_id,
+                allow_sending_without_reply=True,
+                read_timeout=120.0,
+                write_timeout=120.0,
+            )
+        else:
+            kwargs: Dict[str, Any] = {
+                "chat_id": chat_id,
+                "video": file_bytes,
+                "filename": "octa_video.mp4",
+                "caption": caption[:1024],
+                "supports_streaming": True,
+                "reply_markup": reply_markup,
+                "reply_to_message_id": reply_to_id,
+                "allow_sending_without_reply": True,
+                "read_timeout": 150.0,
+                "write_timeout": 150.0,
+            }
+            if width:
+                kwargs["width"] = int(width)
+            if height:
+                kwargs["height"] = int(height)
+            if duration:
+                kwargs["duration"] = int(duration)
+            msg = await context.bot.send_video(**kwargs)
+
+        _, fid = _extract_file_id_from_ptb_msg(msg)
+        return True, fid, ""
+    except TelegramError as exc:
+        return False, "", str(exc)
+    except Exception as exc:
+        log.warning("Bytes upload fallback failed: %s", exc)
+        return False, "", f"خطا در آپلود مستقیم فایل ({type(exc).__name__})"
 
 
 async def _deliver_from_bridge(
@@ -1014,6 +1104,11 @@ async def _execute_social_download(
 
             s0 = valid_slides[0]
             delivery = s0.get("delivery") or "direct_url"
+            s0_type = s0.get("media_type") or "video"
+            s0_size = int(s0.get("size_bytes") or 0)
+            s0_w = int(s0.get("width") or 0)
+            s0_h = int(s0.get("height") or 0)
+            s0_dur = int(s0.get("duration") or 0)
 
             if delivery == "bridge" and s0.get("bridge"):
                 ok_br, err_br = await _deliver_from_bridge(
@@ -1025,20 +1120,43 @@ async def _execute_social_download(
                 await _safe_edit(status_msg, f"❌ {err_br}")
                 return
 
-            media_ref = s0.get("temp_url") if delivery == "temp_url" else s0.get("direct_url")
-            ok, fid, err = await _send_single_from_ref(
-                context=context,
-                chat_id=chat_id,
-                media_type=s0.get("media_type") or "video",
-                media_ref=str(media_ref or ""),
-                caption=caption_footer,
-                reply_markup=kb,
-                reply_to_id=reply_to_id,
-                width=int(s0.get("width") or 0),
-                height=int(s0.get("height") or 0),
-                duration=int(s0.get("duration") or 0),
-            )
+            ok, fid, err = False, "", ""
+            media_ref = str((s0.get("temp_url") if delivery == "temp_url" else s0.get("direct_url")) or "")
+            url_size_cap = (4 * 1024 * 1024) if s0_type == "photo" else (19 * 1024 * 1024)
 
+            # اگر فایل temp_url زیر سقف ۱۹ مگابایت است، ابتدا ارسال سریع با URL تست می‌شود
+            if media_ref and not (delivery == "temp_url" and s0_size > url_size_cap):
+                ok, fid, err = await _send_single_from_ref(
+                    context=context,
+                    chat_id=chat_id,
+                    media_type=s0_type,
+                    media_ref=media_ref,
+                    caption=caption_footer,
+                    reply_markup=kb,
+                    reply_to_id=reply_to_id,
+                    width=s0_w,
+                    height=s0_h,
+                    duration=s0_dur,
+                )
+
+            # اگر ارسال با temp_url شکست خورد (یا حجم >19MB بود)، مستقیم بایت‌ها را آپلود می‌کنیم
+            if not ok and delivery == "temp_url" and s0.get("temp_url") and not _is_job_cancelled(job_id):
+                log.info("temp_url send failed or >19MB (%s); falling back to direct bytes upload", err)
+                ok, fid, err = await _send_single_via_bytes_fallback(
+                    context=context,
+                    chat_id=chat_id,
+                    media_type=s0_type,
+                    download_url=str(s0["temp_url"]),
+                    caption=caption_footer,
+                    reply_markup=kb,
+                    reply_to_id=reply_to_id,
+                    width=s0_w,
+                    height=s0_h,
+                    duration=s0_dur,
+                    job_id=job_id,
+                )
+
+            # اگر direct_url توسط تلگرام رد شد، از Worker لینک موقت یا کانال پل می‌گیریم + Fallback بایت‌ها
             if not ok and delivery == "direct_url" and not _is_job_cancelled(job_id):
                 log.info("Single direct_url rejected by Telegram (%s); requesting /api/prepare_temp...", err)
                 prep = await _call_worker(
@@ -1068,18 +1186,42 @@ async def _execute_social_download(
                             return
                         err = err_br
                     elif ps0.get("temp_url"):
-                        ok, fid, err = await _send_single_from_ref(
-                            context=context,
-                            chat_id=chat_id,
-                            media_type=ps0.get("media_type") or "video",
-                            media_ref=str(ps0["temp_url"]),
-                            caption=caption_footer,
-                            reply_markup=kb,
-                            reply_to_id=reply_to_id,
-                            width=int(ps0.get("width") or 0),
-                            height=int(ps0.get("height") or 0),
-                            duration=int(ps0.get("duration") or 0),
-                        )
+                        ps_size = int(ps0.get("size_bytes") or 0)
+                        ps_type = ps0.get("media_type") or s0_type
+                        ps_w = int(ps0.get("width") or s0_w)
+                        ps_h = int(ps0.get("height") or s0_h)
+                        ps_dur = int(ps0.get("duration") or s0_dur)
+                        if ps_size <= url_size_cap:
+                            ok, fid, err = await _send_single_from_ref(
+                                context=context,
+                                chat_id=chat_id,
+                                media_type=ps_type,
+                                media_ref=str(ps0["temp_url"]),
+                                caption=caption_footer,
+                                reply_markup=kb,
+                                reply_to_id=reply_to_id,
+                                width=ps_w,
+                                height=ps_h,
+                                duration=ps_dur,
+                            )
+                        if not ok and not _is_job_cancelled(job_id):
+                            ok, fid, err = await _send_single_via_bytes_fallback(
+                                context=context,
+                                chat_id=chat_id,
+                                media_type=ps_type,
+                                download_url=str(ps0["temp_url"]),
+                                caption=caption_footer,
+                                reply_markup=kb,
+                                reply_to_id=reply_to_id,
+                                width=ps_w,
+                                height=ps_h,
+                                duration=ps_dur,
+                                job_id=job_id,
+                            )
+
+            if _is_job_cancelled(job_id) or err == "CANCELLED":
+                await _safe_edit(status_msg, "🚫 عملیات دانلود توسط شما لغو شد.")
+                return
 
             if ok:
                 await _safe_delete(status_msg)
@@ -1088,7 +1230,7 @@ async def _execute_social_download(
                         cache_hash,
                         {
                             "is_slideshow": False,
-                            "media_type": s0.get("media_type") or "video",
+                            "media_type": s0_type,
                             "file_id": fid,
                             "quality_height": int(s0.get("quality_height") or cur_h),
                         },
@@ -1121,7 +1263,11 @@ async def _execute_social_download(
             context, chat_id, slide_items, caption_footer, kb, reply_to_id
         )
 
-        if not ok_sl and any(s.get("delivery") == "direct_url" for s in valid_slides) and not _is_job_cancelled(job_id):
+        if (
+            not ok_sl
+            and any(s.get("delivery") == "direct_url" for s in valid_slides)
+            and not _is_job_cancelled(job_id)
+        ):
             indices = [int(s.get("index", i)) for i, s in enumerate(valid_slides)]
             prep = await _call_worker(
                 "POST",
