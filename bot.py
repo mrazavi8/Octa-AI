@@ -4328,8 +4328,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(voice_action_callback_handler, pattern="^vc:"))
     app.add_handler(CallbackQueryHandler(admin_callback_handler, pattern="^adm:"))
     app.add_handler(CallbackQueryHandler(music_search_callback_handler, pattern="^ms:"))
-    app.add_handler(CallbackQueryHandler(handle_social_callback, pattern=r"^soc_(rec|cap):"))
-
+    app.add_handler(CallbackQueryHandler(handle_social_callback, pattern=r"^soc_(rec|cap|hd|cancel):"))
     supported_filters = (
         (
             filters.TEXT
