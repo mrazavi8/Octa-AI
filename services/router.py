@@ -172,9 +172,13 @@ async def route_intent(
 
     routers = []
     if groq_client:
-        routers.append((groq_client, GROQ_ROUTER_MODEL, "Groq-Fast", 4.5))
-        if GROQ_ROUTER_MODEL != "qwen/qwen3.8-27b":
-            routers.append((groq_client, "qwen/qwen3.8-27b", "Groq-Qwen", 5.5))
+        routers.append((groq_client, GROQ_ROUTER_MODEL, "Groq-Primary", 4.5))
+        fallback_groq = (
+            "openai/gpt-oss-20b"
+            if GROQ_ROUTER_MODEL == "llama-3.3-70b-versatile"
+            else "llama-3.3-70b-versatile"
+        )
+        routers.append((groq_client, fallback_groq, "Groq-Fallback", 5.5))
     for p in PROVIDERS:
         if p["models"] and p["name"] != "Groq":
             routers.append((p["client"], p["models"][0], p["name"], 8.0))
@@ -228,7 +232,6 @@ def _validate_route(data: dict, has_image: bool, original_text: str) -> dict:
         raw_t = str(raw_titles[idx]).strip() if idx < len(raw_titles) and isinstance(raw_titles[idx], str) else ""
         nice_t = _clean_display_title(raw_t, qs)
         t_key = nice_t.lower().replace("ي", "ی").replace("ك", "ک").strip()
-        # اگر مسیریاب چند کوئری برای یک عنوان یکسان ساخته بود، فقط اولی را نگه دار تا ۳ عکس متفاوت از همان گرفته شود
         if t_key and t_key in seen_title_keys:
             continue
         if t_key:
