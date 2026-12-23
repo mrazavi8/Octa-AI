@@ -86,6 +86,7 @@ from services.music_search import (
 from services.router import route_intent
 from services.social_worker import (
     extract_social_url as worker_extract_social_url,
+    handle_credits_command,
     handle_social_callback,
     handle_social_link_message,
     handle_worker_status_command,
@@ -4319,6 +4320,7 @@ def main() -> None:
     app.add_handler(CommandHandler("reset", reset_command))
     app.add_handler(CommandHandler("debug", debug_command))
     app.add_handler(CommandHandler("worker", worker_command))
+    app.add_handler(CommandHandler(["credits", "quota"], handle_credits_command))
     app.add_handler(CommandHandler(["broadcast", "brodcast"], broadcast_command))
     app.add_handler(CommandHandler(["setvoice", "speaker", "setvc"], setvoice_command))
     app.add_handler(CommandHandler(["admin", "panel", "adminvoices"], admin_command))
@@ -4328,7 +4330,12 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(voice_action_callback_handler, pattern="^vc:"))
     app.add_handler(CallbackQueryHandler(admin_callback_handler, pattern="^adm:"))
     app.add_handler(CallbackQueryHandler(music_search_callback_handler, pattern="^ms:"))
-    app.add_handler(CallbackQueryHandler(handle_social_callback, pattern=r"^soc_(rec|cap|hd|cancel):"))
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_social_callback,
+            pattern=r"^soc_(rec|cap|hd|cancel|720|1080|mp3):",
+        )
+    )
     supported_filters = (
         (
             filters.TEXT
