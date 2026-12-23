@@ -6,7 +6,7 @@ import logging
 import os
 import re
 import time
-from collections import deque
+from collections import OrderedDict, deque
 
 import httpx
 from openai import (
@@ -55,7 +55,7 @@ from services.audio import (
     transcribe_voice,
 )
 from services.image_search import get_image_search_status, search_and_download_images
-from services.media import edit_image, generate_image
+from services.media import close_media_http, edit_image, generate_image
 from services.music import generate_music, get_music_pool_status
 from services.music_recognize import (
     download_social_media_content,
@@ -85,6 +85,7 @@ from services.music_search import (
 )
 from services.router import route_intent
 from services.social_worker import (
+    close_social_worker_http,
     extract_social_url as worker_extract_social_url,
     handle_credits_command,
     handle_social_callback,
@@ -97,8 +98,10 @@ from services.social_worker import (
 from services.storage import (
     check_and_increment_quota,
     clear_user_history,
+    close_storage_http,
     get_all_users,
     get_storage_status,
+    get_user_history_lock,
     get_users_count,
     load_user_history,
     refund_quota,
@@ -108,6 +111,7 @@ from services.storage import (
 )
 from services.voices import (
     add_voice_to_catalog,
+    close_voices_http,
     cycle_voice_page_size,
     delete_voice_from_catalog,
     ensure_voices_loaded,
@@ -221,9 +225,18 @@ MODEL_IDENTITY_RE = re.compile(
 
 _INTERNAL_MODEL_LEAK_RE = re.compile(
     r"\b(?:gpt-?6\.2-?astra|gemini-?4-?argon|gemini-?3\.8-?flash|gemini-?2\.5-?flash|gemini-?flash-?latest|"
-    r"deepseek-?v4\.1-?flash|claude-?haiku-?5\.5|qwen/?qwen3\.8-?27b|openai/?gpt-?oss-?(?:20b|120b)|tooken\.?club)\b",
+    r"deepseek-?v4\.1-?flash|claude-?haiku-?5\.5|qwen/?qwen3\.8-?27b|llama-?3\.3-?70b(?:-?versatile)?|"
+    r"openai/?gpt-?oss-?(?:20b|120b)|tooken\.?club)\b",
     re.IGNORECASE,
 )
+
+_TECH_LEAK_RE = re.compile(
+    r"(?:https?://|tooken|groq|gemini|openai|cloudflare|blaze|fish\s*audio|huggingface|gradio|"
+    r"upstash|redis|railway|shazam|serper|ffmpeg|traceback|exception|timed?\s*out|status\s*code|"
+    r"\b(?:401|402|403|404|429|500|502|503|504)\b)",
+    re.IGNORECASE,
+)
+_PERSIAN_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
 
 disabled_models: set[tuple[str, str]] = set()
 model_cooldowns: dict[tuple[str, str], float] = {}
@@ -233,21 +246,55 @@ last_success_info: str = "هنوز پاسخ موفقی ثبت نشده است."
 active_music_users: set[int] = set()
 active_music_search_users: set[int] = set()
 active_social_dl_users: set[int] = set()
-music_search_pick_cache: dict[str, dict] = {}
-tts_reply_cache: dict[tuple[int, int], str] = {}
 active_tts_users: set[int] = set()
-voice_origin_cache: dict[tuple[int, int], dict] = {}
-tts_audio_file_cache: dict[tuple[int, int, str, str], str] = {}
-user_sample_msg_cache: dict[int, tuple[int, int]] = {}
+
+# کش‌های LRU محدود در RAM (جلوگیری از پاک‌شدن ناگهانی دکمه‌های کاربران و نشت رم)
+music_search_pick_cache: OrderedDict[str, dict] = OrderedDict()
+tts_reply_cache: OrderedDict[tuple[int, int], str] = OrderedDict()
+voice_origin_cache: OrderedDict[tuple[int, int], dict] = OrderedDict()
+tts_audio_file_cache: OrderedDict[tuple[int, int, str, str], str] = OrderedDict()
+user_sample_msg_cache: OrderedDict[int, tuple[int, int]] = OrderedDict()
+
+MAX_PICK_CACHE = 250
+MAX_TTS_REPLY_CACHE = 300
+MAX_VOICE_ORIGIN_CACHE = 350
+MAX_TTS_AUDIO_CACHE = 350
+MAX_SAMPLE_MSG_CACHE = 1000
+
 admin_input_states: dict[int, dict] = {}
 admin_sort_selected: dict[int, str] = {}
 _broadcast_running: bool = False
 _prewarm_running: bool = False
 _draft_http: httpx.AsyncClient | None = None
+_draft_http_loop_id: int | None = None
+
+
+def _lru_put(cache: OrderedDict, key, value, maxsize: int) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > maxsize:
+        cache.popitem(last=False)
+
+
+def _lru_get(cache: OrderedDict, key, default=None):
+    if key in cache:
+        cache.move_to_end(key)
+        return cache[key]
+    return default
 
 
 def _is_admin(user_id: int | None) -> bool:
     return bool(ADMIN_USER_ID and user_id and user_id == ADMIN_USER_ID)
+
+
+def _format_user_error(user_id: int | None, exc: Exception, fallback_fa: str) -> str:
+    """نمایش جزئیات خطا فقط برای مدیر و محافظت از هویت برند در برابر کاربران عادی"""
+    raw = str(exc).strip()
+    if _is_admin(user_id):
+        return f"⚠️ {raw[:220]}" if raw else f"⚠️ {fallback_fa}"
+    if raw and _PERSIAN_CHAR_RE.search(raw) and not _TECH_LEAK_RE.search(raw) and len(raw) <= 220:
+        return raw if raw.startswith(("⚠️", "⏳", "❌", "🎧")) else f"⚠️ {raw}"
+    return f"⚠️ {fallback_fa}"
 
 
 def _normalize_persian(text: str) -> str:
@@ -323,13 +370,34 @@ def _get_models_for_provider(provider: dict, is_fast: bool = False) -> list[str]
 
 
 def _get_draft_http() -> httpx.AsyncClient:
-    global _draft_http
-    if _draft_http is None or _draft_http.is_closed:
+    global _draft_http, _draft_http_loop_id
+    loop_id = id(asyncio.get_running_loop())
+    if _draft_http is None or _draft_http.is_closed or _draft_http_loop_id != loop_id:
         _draft_http = httpx.AsyncClient(
             timeout=httpx.Timeout(10.0, connect=5.0),
             limits=httpx.Limits(max_keepalive_connections=20, max_connections=40),
         )
+        _draft_http_loop_id = loop_id
     return _draft_http
+
+
+async def _post_shutdown(application) -> None:
+    """بستن تمیز تمام کلاینت‌های HTTP در هنگام خاموشی یا ری‌استارت ربات"""
+    global _draft_http, _draft_http_loop_id
+    if _draft_http and not _draft_http.is_closed:
+        try:
+            await _draft_http.aclose()
+        except Exception:
+            pass
+    _draft_http = None
+    _draft_http_loop_id = None
+    await asyncio.gather(
+        close_storage_http(),
+        close_media_http(),
+        close_voices_http(),
+        close_social_worker_http(),
+        return_exceptions=True,
+    )
 
 
 async def send_message_draft(chat_id: int, draft_id: int, text: str) -> bool:
@@ -359,6 +427,17 @@ async def send_message_draft(chat_id: int, draft_id: int, text: str) -> bool:
 def _fire_and_forget(coro) -> None:
     task = asyncio.create_task(coro)
     task.add_done_callback(lambda t: t.exception() if not t.cancelled() and t.exception() else None)
+
+
+async def _record_history_turn(
+    user_id: int, history: deque, user_content: str, assistant_content: str
+) -> None:
+    """ثبت ایمن هر نوبت گفت‌وگو بدون تداخل هم‌زمانی روی deque و ذخیره در Redis"""
+    async with get_user_history_lock(user_id):
+        history.append({"role": "user", "content": user_content})
+        history.append({"role": "assistant", "content": assistant_content})
+        snapshot = list(history)
+    _fire_and_forget(save_user_history(user_id, snapshot))
 
 
 async def _tg_retry(coro_factory, retries: int = 3):
@@ -514,9 +593,7 @@ async def safe_edit_or_send(
                 )
 
     if has_tts_btn and sent_msg:
-        if len(tts_reply_cache) > 200:
-            tts_reply_cache.clear()
-        tts_reply_cache[(sent_msg.chat_id, sent_msg.message_id)] = text
+        _lru_put(tts_reply_cache, (sent_msg.chat_id, sent_msg.message_id), text, MAX_TTS_REPLY_CACHE)
 
     return sent_msg, has_tts_btn
 
@@ -705,7 +782,7 @@ async def generate_ai_reply(
     user_id: int,
     chat_id: int,
     prompt_text: str,
-    image_data_url: str | None,
+    image_data_urls: list[str] | None,
     status_message: Message | None,
     history: deque,
     draft_id: int | None = None,
@@ -713,7 +790,8 @@ async def generate_ai_reply(
     is_fast: bool = False,
 ) -> str:
     global last_errors, last_success_info
-    has_image = image_data_url is not None
+    img_urls = [u for u in (image_data_urls or []) if u][:2]
+    has_image = bool(img_urls)
     use_fast = is_fast and not has_image
     ordered = _get_ordered_providers(is_fast=use_fast)
     if not ordered:
@@ -730,17 +808,13 @@ async def generate_ai_reply(
             if has_image and not provider.get("supports_vision", False):
                 continue
 
-            user_message = (
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt_text},
-                        {"type": "image_url", "image_url": {"url": image_data_url}},
-                    ],
-                }
-                if has_image
-                else {"role": "user", "content": prompt_text}
-            )
+            if has_image:
+                content_parts: list[dict] = [{"type": "text", "text": prompt_text}]
+                for u in img_urls:
+                    content_parts.append({"type": "image_url", "image_url": {"url": u}})
+                user_message = {"role": "user", "content": content_parts}
+            else:
+                user_message = {"role": "user", "content": prompt_text}
             messages = base_messages + [user_message]
 
             for model in _get_models_for_provider(provider, is_fast=use_fast):
@@ -767,12 +841,11 @@ async def generate_ai_reply(
                     elapsed = time.monotonic() - start_time
                     model_cooldowns.pop(mkey, None)
 
-                    history_entry = f"[تصویر پیوست‌شده]\n{prompt_text}" if has_image else prompt_text
-                    history.append({"role": "user", "content": history_entry})
-                    history.append({"role": "assistant", "content": reply})
-                    _fire_and_forget(save_user_history(user_id, list(history)))
+                    img_prefix = f"[{len(img_urls)} تصویر پیوست‌شده]\n" if len(img_urls) > 1 else "[تصویر پیوست‌شده]\n"
+                    history_entry = f"{img_prefix}{prompt_text}" if has_image else prompt_text
+                    await _record_history_turn(user_id, history, history_entry, reply)
 
-                    mode_tag = "Vision" if has_image else ("Fast" if use_fast else "Pro")
+                    mode_tag = f"Vision×{len(img_urls)}" if len(img_urls) > 1 else ("Vision" if has_image else ("Fast" if use_fast else "Pro"))
                     last_success_info = (
                         f"{provider['name']} ({model} - {mode_tag}) "
                         f"در {elapsed:.2f} ثانیه (شروع: {ttft:.2f}s)"
@@ -811,8 +884,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"سلام! 👋\n"
         f"من دستیار هوش مصنوعی چندرسانه‌ای <b>{html.escape(BRAND_NAME)}</b> هستم.\n\n"
         "کارهایی که می‌تونی همین الان از من بخوای:\n"
-        "• 💬 <b>گفت‌وگو و تحلیل تصویر:</b> هر سؤال متنی، پیام فورواردی یا عکسی بفرست.\n"
-        "• 📥 <b>دانلود از اینستاگرام و شبکه‌های اجتماعی:</b> فقط لینک ریلز، پست، تیک‌تاک یا شورتس رو بفرست تا برات دانلود کنم (اگه آهنگ داشته باشه، دکمه دانلود موزیکش هم زیرش میاد!).\n"
+        "• 💬 <b>گفت‌وگو و تحلیل تصویر:</b> هر سؤال متنی، پیام فورواردی یا عکسی بفرست (حتی مقایسه دو عکس با ریپلای!).\n"
+        "• 📥 <b>دانلود از اینستاگرام و شبکه‌های اجتماعی:</b> فقط لینک ریلز، پست، تیک‌تاک یا یوتیوب رو بفرست تا برات دانلود کنم (اگه آهنگ داشته باشه، دکمه دانلود موزیکش هم زیرش میاد!).\n"
         "• 🔎 <b>جستجو و ارسال عکس واقعی:</b> عکس هر محصول، برند یا مدلی رو بخوای از گوگل برات پیدا می‌کنم و می‌فرستم.\n"
         "• 🎧 <b>جستجو و تشخیص موزیک:</b> اسم آهنگ رو بگو یا روی لینک/ویدیو ریپلای کن و بگو «آهنگشو بفرست» تا موزیک کاملش رو برات بفرستم.\n"
         "• 🎤 <b>درک ویس:</b> ویس بفرست تا بفهمم و جواب بدم (حتی با ریپلای ویس روی عکس!).\n"
@@ -920,28 +993,46 @@ async def _build_debug_html() -> str:
 
 
 async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if ADMIN_USER_ID and update.effective_user.id != ADMIN_USER_ID:
-        await update.message.reply_text(
+    msg = update.message
+    if not msg:
+        return
+    if not ADMIN_USER_ID:
+        await msg.reply_text(
+            "⚠️ برای امنیت ربات، ابتدا متغیر ADMIN_USER_ID را در Railway تنظیم کنید.",
+            reply_to_message_id=msg.message_id,
+        )
+        return
+    if not _is_admin(update.effective_user.id):
+        await msg.reply_text(
             "⛔ این دستور فقط برای مدیر ربات فعال است.",
-            reply_to_message_id=update.message.message_id,
+            reply_to_message_id=msg.message_id,
         )
         return
 
-    msg = await _build_debug_html()
+    body = await _build_debug_html()
     await _tg_retry(
-        lambda: update.message.reply_text(
-            msg,
+        lambda: msg.reply_text(
+            body,
             parse_mode=ParseMode.HTML,
-            reply_to_message_id=update.message.message_id,
+            reply_to_message_id=msg.message_id,
         )
     )
 
 
 async def worker_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if ADMIN_USER_ID and update.effective_user.id != ADMIN_USER_ID:
-        await update.message.reply_text(
+    msg = update.message
+    if not msg:
+        return
+    if not ADMIN_USER_ID:
+        await msg.reply_text(
+            "⚠️ برای امنیت ربات، ابتدا متغیر ADMIN_USER_ID را در Railway تنظیم کنید.",
+            reply_to_message_id=msg.message_id,
+        )
+        return
+    if not _is_admin(update.effective_user.id):
+        await msg.reply_text(
             "⛔ این دستور فقط برای مدیر ربات فعال است.",
-            reply_to_message_id=update.message.message_id,
+            reply_to_message_id=msg.message_id,
         )
         return
 
@@ -1013,7 +1104,7 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         )
         return
 
-    if update.effective_user.id != ADMIN_USER_ID:
+    if not _is_admin(update.effective_user.id):
         await msg.reply_text(
             "⛔ این دستور فقط برای مدیر ربات فعال است.",
             reply_to_message_id=msg.message_id,
@@ -1317,14 +1408,17 @@ async def _attach_bg_music_button(
     if not track_req or not track_req.get("song_title_en"):
         return
 
-    if len(music_search_pick_cache) > 200:
-        music_search_pick_cache.clear()
     tok = f"bg_{user_id % 10000}_{int(time.time() * 1000) % 1_000_000}"
-    music_search_pick_cache[tok] = {
-        **track_req,
-        "orig_msg_id": orig_msg_id,
-        "keep_msg": True,
-    }
+    _lru_put(
+        music_search_pick_cache,
+        tok,
+        {
+            **track_req,
+            "orig_msg_id": orig_msg_id,
+            "keep_msg": True,
+        },
+        MAX_PICK_CACHE,
+    )
 
     title_lbl = (track_req.get("song_title_fa") or track_req["song_title_en"])[:28]
     rows: list[list[InlineKeyboardButton]] = []
@@ -1373,14 +1467,17 @@ async def _attach_social_music_button(
     if not found_req or not found_req.get("song_title_en"):
         return
 
-    if len(music_search_pick_cache) > 200:
-        music_search_pick_cache.clear()
     tok = f"sm_{user_id % 10000}_{int(time.time() * 1000) % 1_000_000}"
-    music_search_pick_cache[tok] = {
-        **found_req,
-        "orig_msg_id": sent_msg.message_id,
-        "keep_msg": True,
-    }
+    _lru_put(
+        music_search_pick_cache,
+        tok,
+        {
+            **found_req,
+            "orig_msg_id": sent_msg.message_id,
+            "keep_msg": True,
+        },
+        MAX_PICK_CACHE,
+    )
 
     title_lbl = (found_req.get("song_title_fa") or found_req["song_title_en"])[:24]
     btn_text = f"🎵 دانلود موزیک این ویدیو · {title_lbl}"
@@ -1413,7 +1510,7 @@ async def music_search_callback_handler(update: Update, context: ContextTypes.DE
 
     if action == "pick" and len(parts) > 2:
         token = parts[2]
-        item = music_search_pick_cache.get(token)
+        item = _lru_get(music_search_pick_cache, token)
         if not item:
             try:
                 await query.answer("این لیست منقضی شده است؛ لطفاً دوباره درخواست بده.", show_alert=True)
@@ -1447,10 +1544,15 @@ async def music_search_callback_handler(update: Update, context: ContextTypes.DE
                 await _safe_delete(query.message)
         except Exception as exc:
             logger.error("خطا در دانلود موزیک انتخابی: %s", exc)
+            err_txt = _format_user_error(
+                user_id,
+                exc,
+                "نتونستم این موزیک رو الان ارسال کنم؛ لطفاً کمی بعد دوباره امتحان کن.",
+            )
             try:
                 await context.bot.send_message(
                     chat_id=chat_id,
-                    text=f"⚠️ {str(exc)[:220]}",
+                    text=err_txt,
                     reply_to_message_id=item.get("orig_msg_id"),
                 )
             except TelegramError:
@@ -1793,7 +1895,7 @@ async def _send_voice_sample(
                 reply_markup=markup,
             )
         )
-        user_sample_msg_cache[user_id] = (chat_id, sent.message_id)
+        _lru_put(user_sample_msg_cache, user_id, (chat_id, sent.message_id), MAX_SAMPLE_MSG_CACHE)
         return
 
     _fire_and_forget(bot.send_chat_action(chat_id=chat_id, action=ChatAction.RECORD_VOICE))
@@ -1813,7 +1915,7 @@ async def _send_voice_sample(
             read_timeout=60,
         )
     )
-    user_sample_msg_cache[user_id] = (chat_id, sent.message_id)
+    _lru_put(user_sample_msg_cache, user_id, (chat_id, sent.message_id), MAX_SAMPLE_MSG_CACHE)
     if sent.voice and sent.voice.file_id:
         _fire_and_forget(save_sample_file_id(voice, sent.voice.file_id))
 
@@ -1832,7 +1934,7 @@ async def _send_tts_voice_reply(
 ) -> Message:
     global last_success_info
     cache_key = (chat_id, source_msg_id, voice["key"], voice.get("reference_id", ""))
-    cached_fid = tts_audio_file_cache.get(cache_key)
+    cached_fid = _lru_get(tts_audio_file_cache, cache_key)
 
     role_tag = "پیش‌فرض" if not is_override else (voice.get("style") or gender_label(voice["gender"]))
     caption = (
@@ -1882,9 +1984,7 @@ async def _send_tts_voice_reply(
                 retries=3,
             )
             if sent.voice and sent.voice.file_id:
-                if len(tts_audio_file_cache) > 300:
-                    tts_audio_file_cache.clear()
-                tts_audio_file_cache[cache_key] = sent.voice.file_id
+                _lru_put(tts_audio_file_cache, cache_key, sent.voice.file_id, MAX_TTS_AUDIO_CACHE)
         finally:
             draft_stop_event.set()
             stop_event.set()
@@ -1894,13 +1994,16 @@ async def _send_tts_voice_reply(
             except asyncio.CancelledError:
                 pass
 
-    if len(voice_origin_cache) > 300:
-        voice_origin_cache.clear()
-    voice_origin_cache[(chat_id, sent.message_id)] = {
-        "text": text,
-        "source_msg_id": source_msg_id,
-        "voice_key": voice["key"],
-    }
+    _lru_put(
+        voice_origin_cache,
+        (chat_id, sent.message_id),
+        {
+            "text": text,
+            "source_msg_id": source_msg_id,
+            "voice_key": voice["key"],
+        },
+        MAX_VOICE_ORIGIN_CACHE,
+    )
 
     if is_override:
         tip_text = (
@@ -2088,7 +2191,7 @@ async def tts_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     key = (query.message.chat_id, query.message.message_id)
-    text = tts_reply_cache.get(key) or (query.message.text or "")
+    text = _lru_get(tts_reply_cache, key) or (query.message.text or "")
     if not text.strip():
         try:
             await query.answer("متن این پیام برای تبدیل به صدا در دسترس نیست.", show_alert=True)
@@ -2119,10 +2222,8 @@ async def tts_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         )
     except Exception as exc:
         logger.error("خطا در دکمه ویس: %s", exc)
-        err_reply = (
-            f"⚠️ خطای ویس:\n{str(exc)[:220]}"
-            if _is_admin(user_id)
-            else "تولید ویس با خطا مواجه شد؛ لطفاً دوباره امتحان کن."
+        err_reply = _format_user_error(
+            user_id, exc, "تولید ویس با خطا مواجه شد؛ لطفاً دوباره امتحان کن."
         )
         try:
             await query.message.reply_text(err_reply, reply_to_message_id=query.message.message_id)
@@ -2156,7 +2257,7 @@ async def voice_action_callback_handler(update: Update, context: ContextTypes.DE
     if action == "list" and len(parts) > 2:
         tab = "female" if parts[2] in ("f", "female") else "male"
         req_page = int(parts[3]) if (len(parts) > 3 and parts[3].isdigit()) else None
-        origin = voice_origin_cache.get((chat_id, msg_id), {})
+        origin = _lru_get(voice_origin_cache, (chat_id, msg_id)) or {}
         current_key = origin.get("voice_key", "")
         markup = _build_inline_voice_picker(tab, current_key, voice_msg_id=msg_id, page=req_page)
         try:
@@ -2211,7 +2312,7 @@ async def voice_action_callback_handler(update: Update, context: ContextTypes.DE
 
         target_voice = get_voice_by_key(parts[2])
         origin_msg_id = int(parts[3]) if (action == "use_s" and len(parts) > 3 and parts[3].isdigit()) else msg_id
-        origin = voice_origin_cache.get((chat_id, origin_msg_id))
+        origin = _lru_get(voice_origin_cache, (chat_id, origin_msg_id))
 
         if not target_voice or target_voice.get("hidden") or not origin:
             try:
@@ -3306,14 +3407,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     _fire_and_forget(register_user(user_id))
     await ensure_music_detect_settings_loaded()
 
-    img_bytes_list: list[bytes] = []
-    img_mime = "image/jpeg"
+    img_items: list[tuple[bytes, str]] = []
 
     img_obj, mime1 = get_image_source(msg)
     if img_obj:
         try:
-            img_bytes_list.append(await download_tg_bytes(img_obj))
-            img_mime = mime1 or "image/jpeg"
+            img_items.append((await download_tg_bytes(img_obj), mime1 or "image/jpeg"))
         except Exception as exc:
             logger.warning("خطا در دانلود تصویر پیام فعلی: %s", exc)
 
@@ -3324,11 +3423,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         rep_img_obj, mime2 = get_image_source(replied)
         if rep_img_obj:
             try:
-                img_bytes_list.append(await download_tg_bytes(rep_img_obj))
-                if not img_obj:
-                    img_mime = mime2 or "image/jpeg"
+                img_items.append((await download_tg_bytes(rep_img_obj), mime2 or "image/jpeg"))
             except Exception as exc:
                 logger.warning("خطا در دانلود تصویر پیام ریپلای‌شده: %s", exc)
+
+    img_bytes_list = [b for b, _ in img_items]
 
     audio_obj, audio_fname, audio_mime = get_audio_source(msg)
     video_obj, video_ext, video_too_big = get_video_source(msg)
@@ -3340,6 +3439,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     is_forwarded = getattr(msg, "forward_origin", None) is not None
 
     if video_obj and not is_explicit_voice_music_find_request(raw_caption_or_text):
+        if is_private:
+            await msg.reply_text(
+                "🎬 ویدیو دریافت شد!\n"
+                "اگر دنبال آهنگ این ویدیو هستی، روش <b>ریپلای</b> کن و بنویس «آهنگش چیه» یا «آهنگشو بفرست» تا موزیک کاملش رو برات پیدا کنم.",
+                parse_mode=ParseMode.HTML,
+                reply_to_message_id=msg.message_id,
+            )
         return
 
     _fire_and_forget(context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING))
@@ -3426,12 +3532,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 is_private=is_private,
                 status_message=status_message,
             )
-            history.append({"role": "user", "content": current_text or "[تشخیص موزیک با ویس/ویدیو]"})
-            history.append({
-                "role": "assistant",
-                "content": f"[فایل موزیک شناسایی و ارسال شد: {res['title_en']} ({res.get('artist_display') or res.get('artist_en', '')})]",
-            })
-            _fire_and_forget(save_user_history(user_id, list(history)))
+            await _record_history_turn(
+                user_id,
+                history,
+                current_text or "[تشخیص موزیک با ویس/ویدیو]",
+                f"[فایل موزیک شناسایی و ارسال شد: {res['title_en']} ({res.get('artist_display') or res.get('artist_en', '')})]",
+            )
         finally:
             active_music_search_users.discard(user_id)
 
@@ -3497,12 +3603,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 is_private=is_private,
                 status_message=status_message,
             )
-            history.append({"role": "user", "content": current_text or f"[تشخیص موزیک از لینک: {social_url}]"})
-            history.append({
-                "role": "assistant",
-                "content": f"[فایل موزیک از لینک شناسایی و ارسال شد: {res['title_en']} ({res.get('artist_display') or res.get('artist_en', '')})]",
-            })
-            _fire_and_forget(save_user_history(user_id, list(history)))
+            await _record_history_turn(
+                user_id,
+                history,
+                current_text or f"[تشخیص موزیک از لینک: {social_url}]",
+                f"[فایل موزیک از لینک شناسایی و ارسال شد: {res['title_en']} ({res.get('artist_display') or res.get('artist_en', '')})]",
+            )
         finally:
             active_music_search_users.discard(user_id)
 
@@ -3623,11 +3729,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await _safe_delete(status_message)
             last_success_info = f"Social Download ({source_name} | {m_type})"
 
-            history.append({"role": "user", "content": current_text or f"[لینک شبکه اجتماعی: {social_url}]"})
-            history.append({"role": "assistant", "content": f"[محتوای لینک دانلود و ارسال شد: {social_url}]"})
-            _fire_and_forget(save_user_history(user_id, list(history)))
+            await _record_history_turn(
+                user_id,
+                history,
+                current_text or f"[لینک شبکه اجتماعی: {social_url}]",
+                f"[محتوای لینک دانلود و ارسال شد: {social_url}]",
+            )
 
-            # اگر محتوا ویدیو یا صوت بود، در پس‌زمینه موزیکش را بررسی کن و در صورت وجود، دکمه شیشه‌ای اضافه کن
             if m_type != "photo" and sent_media:
                 _fire_and_forget(
                     _attach_social_music_button(
@@ -3688,9 +3796,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                         update, context, social_url, want_music_directly=True
                     )
                     last_success_info = "Social Worker Music Recognition (Octa-Downloader)"
-                    history.append({"role": "user", "content": current_text or f"[تشخیص موزیک از لینک: {social_url}]"})
-                    history.append({"role": "assistant", "content": f"[درخواست تشخیص موزیک برای لینک پردازش شد: {social_url}]"})
-                    _fire_and_forget(save_user_history(user_id, list(history)))
+                    await _record_history_turn(
+                        user_id,
+                        history,
+                        current_text or f"[تشخیص موزیک از لینک: {social_url}]",
+                        f"[درخواست تشخیص موزیک برای لینک پردازش شد: {social_url}]",
+                    )
                 finally:
                     active_music_search_users.discard(user_id)
                 return
@@ -3747,9 +3858,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                         update, context, social_dl_url, want_music_directly=False
                     )
                     last_success_info = "Social Worker Download (Octa-Downloader)"
-                    history.append({"role": "user", "content": current_text or f"[لینک شبکه اجتماعی: {social_dl_url}]"})
-                    history.append({"role": "assistant", "content": f"[محتوای لینک دانلود و ارسال شد: {social_dl_url}]"})
-                    _fire_and_forget(save_user_history(user_id, list(history)))
+                    await _record_history_turn(
+                        user_id,
+                        history,
+                        current_text or f"[لینک شبکه اجتماعی: {social_dl_url}]",
+                        f"[محتوای لینک دانلود و ارسال شد: {social_dl_url}]",
+                    )
                 finally:
                     active_social_dl_users.discard(user_id)
                 return
@@ -3806,9 +3920,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                             update, context, social_url, want_music_directly=True
                         )
                         last_success_info = "Social Worker Music Recognition (Voice Reply)"
-                        history.append({"role": "user", "content": current_text or f"[تشخیص موزیک از لینک: {social_url}]"})
-                        history.append({"role": "assistant", "content": f"[درخواست تشخیص موزیک برای لینک پردازش شد: {social_url}]"})
-                        _fire_and_forget(save_user_history(user_id, list(history)))
+                        await _record_history_turn(
+                            user_id,
+                            history,
+                            current_text or f"[تشخیص موزیک از لینک: {social_url}]",
+                            f"[درخواست تشخیص موزیک برای لینک پردازش شد: {social_url}]",
+                        )
                     finally:
                         active_music_search_users.discard(user_id)
                     return
@@ -3846,9 +3963,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 "می‌تونم در پاسخ به سؤالات، تحلیل تصاویر، دانلود از اینستاگرام و شبکه‌های اجتماعی، جستجو و ارسال عکس و موزیک واقعی، تشخیص موزیک با ویس و لینک ریلز، تولید و ویرایش عکس، تولید ویس فارسی و ساخت موزیک اختصاصی کمکت کنم. "
                 "چطور می‌تونم امروز همراهت باشم؟"
             )
-            history.append({"role": "user", "content": current_text})
-            history.append({"role": "assistant", "content": identity_reply})
-            _fire_and_forget(save_user_history(user_id, list(history)))
+            await _record_history_turn(user_id, history, current_text, identity_reply)
             last_success_info = "Identity Guard (Instant - 0.01s)"
             sent_msg, has_tts = await safe_edit_or_send(status_message, identity_reply, update, add_tts_button=True)
             if bg_shazam_task and sent_msg:
@@ -3890,13 +4005,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     if len(options) == 1 and has_song_hint:
                         music_req = options[0]
                     elif options:
-                        if len(music_search_pick_cache) > 200:
-                            music_search_pick_cache.clear()
                         rows = []
                         base_ts = int(time.time() * 1000) % 1_000_000
                         for idx, opt in enumerate(options):
                             tok = f"{user_id % 10000}_{base_ts}_{idx}"
-                            music_search_pick_cache[tok] = {**opt, "orig_msg_id": msg.message_id}
+                            _lru_put(
+                                music_search_pick_cache,
+                                tok,
+                                {**opt, "orig_msg_id": msg.message_id},
+                                MAX_PICK_CACHE,
+                            )
                             t_lbl = opt.get("song_title_fa") or opt["song_title_en"]
                             a_lbl = opt.get("artist_fa") or opt.get("artist_en") or ""
                             lbl = f"🎵 {t_lbl} — {a_lbl}" if a_lbl else f"🎵 {t_lbl}"
@@ -3930,12 +4048,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                         is_private=is_private,
                         status_message=status_message,
                     )
-                    history.append({"role": "user", "content": current_text})
-                    history.append({
-                        "role": "assistant",
-                        "content": f"[فایل موزیک ارسال شد: {res['title_en']} ({res.get('artist_display') or res.get('artist_en', '')})]",
-                    })
-                    _fire_and_forget(save_user_history(user_id, list(history)))
+                    await _record_history_turn(
+                        user_id,
+                        history,
+                        current_text,
+                        f"[فایل موزیک ارسال شد: {res['title_en']} ({res.get('artist_display') or res.get('artist_en', '')})]",
+                    )
                 finally:
                     active_music_search_users.discard(user_id)
                 return
@@ -4023,12 +4141,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await _safe_delete(status_message)
             last_success_info = f"Image Search ({engine} - {len(photos)} عکس)"
 
-            history.append({"role": "user", "content": current_text})
-            history.append({
-                "role": "assistant",
-                "content": f"[تصاویر واقعی برای این موارد ارسال شد: {', '.join(unique_labels)}]",
-            })
-            _fire_and_forget(save_user_history(user_id, list(history)))
+            await _record_history_turn(
+                user_id,
+                history,
+                current_text,
+                f"[تصاویر واقعی برای این موارد ارسال شد: {', '.join(unique_labels)}]",
+            )
             return
 
         # --- مسیر A: تولید عکس با هوش مصنوعی ---
@@ -4196,7 +4314,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 active_music_users.discard(user_id)
             return
 
-        # --- مسیر E: چت متنی (سریع یا تخصصی) و تحلیل تصویر با sendMessageDraft ---
+        # --- مسیر E: چت متنی (سریع یا تخصصی) و تحلیل تا ۲ تصویر با sendMessageDraft ---
         if replied and replied_text and current_text:
             final_prompt = (
                 f"متن/کپشن پیامی که کاربر به آن ریپلای کرده:\n«{replied_text}»\n\n"
@@ -4205,19 +4323,23 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         elif is_forwarded and current_text:
             prefix = (
                 "پیام فورواردی همراه با تصویر و متن/کپشن زیر:"
-                if img_bytes_list
+                if img_items
                 else "کاربر این پیام را فوروارد کرده است (آن را بررسی، تحلیل یا پاسخ بده):"
             )
             final_prompt = f"{prefix}\n{current_text}"
         elif current_text:
             final_prompt = current_text
         else:
-            final_prompt = "لطفاً این تصویر را بررسی و تحلیل کن."
+            final_prompt = (
+                "لطفاً این دو تصویر را بررسی و با هم مقایسه کن."
+                if len(img_items) > 1
+                else "لطفاً این تصویر را بررسی و تحلیل کن."
+            )
 
-        image_data_url = None
-        if img_bytes_list:
-            b64_img = base64.b64encode(img_bytes_list[0]).decode("utf-8")
-            image_data_url = f"data:{img_mime};base64,{b64_img}"
+        image_data_urls = [
+            f"data:{mime};base64,{base64.b64encode(raw_b).decode('utf-8')}"
+            for raw_b, mime in img_items[:2]
+        ]
 
         if is_private and status_message is not None:
             await _safe_delete(status_message)
@@ -4259,7 +4381,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 user_id,
                 chat_id,
                 final_prompt,
-                image_data_url,
+                image_data_urls,
                 status_message,
                 history=history,
                 draft_id=draft_id,
@@ -4293,11 +4415,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if bg_shazam_task and not bg_shazam_task.done():
             bg_shazam_task.cancel()
         logger.exception("خطای پیش‌بینی‌نشده در پردازش پیام: %s", exc)
-        await safe_edit_or_send(
-            status_message,
-            f"⚠️ در انجام این درخواست خطایی رخ داد:\n{str(exc)[:180]}",
-            update,
+        safe_err = _format_user_error(
+            user_id,
+            exc,
+            "در انجام این درخواست خطای موقتی رخ داد؛ لطفاً چند ثانیه دیگر دوباره امتحان کنید.",
         )
+        await safe_edit_or_send(status_message, safe_err, update)
 
 
 def main() -> None:
@@ -4314,6 +4437,7 @@ def main() -> None:
         .read_timeout(60.0)
         .write_timeout(120.0)
         .pool_timeout(30.0)
+        .post_shutdown(_post_shutdown)
         .build()
     )
     app.add_handler(CommandHandler("start", start_command))
