@@ -4,25 +4,32 @@ import json
 import logging
 import re
 import time
+from collections import OrderedDict
+
 import httpx
 
 from config import FISH_VOICE_FEMALE, FISH_VOICE_MALE, clean_env
 
 logger = logging.getLogger(__name__)
 
-UPSTASH_REDIS_REST_URL = clean_env("UPSTASH_REDIS_REST_URL")
+UPSTASH_REDIS_REST_URL = clean_env("UPSTASH_REDIS_REST_URL").rstrip("/")
 UPSTASH_REDIS_REST_TOKEN = clean_env("UPSTASH_REDIS_REST_TOKEN")
 CATALOG_REDIS_KEY = "octa:voice_catalog"
-STATS_REDIS_KEY = "octa:voice_stats"
+LEGACY_STATS_REDIS_KEY = "octa:voice_stats"
+STATS_HASH_REDIS_KEY = "octa:voice_stats_h"
 NEW_VOICE_WINDOW_SECONDS = 7 * 86400  # ۷ روز نمایش خودکار نشان 🆕 برای صداهای جدید
+
+MAX_PREFS_CACHE = 3000
+MAX_SAMPLE_CACHE = 1000
 
 _ENV_DEFAULT_GENDER = clean_env("DEFAULT_VOICE_GENDER", "female").lower()
 if _ENV_DEFAULT_GENDER not in ("female", "male"):
     _ENV_DEFAULT_GENDER = "female"
 
 _redis_http: httpx.AsyncClient | None = None
-_prefs_cache: dict[int, dict] = {}
-_sample_cache: dict[str, str] = {}
+_redis_loop_id: int | None = None
+_prefs_cache: OrderedDict[int, dict] = OrderedDict()
+_sample_cache: OrderedDict[str, str] = OrderedDict()
 
 _catalog: list[dict] = []
 _voice_by_key: dict[str, dict] = {}
@@ -127,7 +134,6 @@ def _set_catalog_memory(
     if not cleaned:
         return
 
-    # حداقل یک گوینده باید برای کاربران قابل مشاهده بماند
     if all(v.get("hidden") for v in cleaned):
         cleaned[0]["hidden"] = False
 
@@ -433,13 +439,29 @@ def get_user_recent_voices(prefs: dict, exclude_keys: set[str] | None = None, li
 
 
 # ==============================================================================
-# ارتباط با Upstash Redis
+# ارتباط با Upstash Redis (با آمار اتمیک HINCRBY و کش LRU در RAM)
 # ==============================================================================
 def _get_redis_http() -> httpx.AsyncClient:
-    global _redis_http
-    if _redis_http is None or _redis_http.is_closed:
-        _redis_http = httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=4.0))
+    global _redis_http, _redis_loop_id
+    loop_id = id(asyncio.get_running_loop())
+    if _redis_http is None or _redis_http.is_closed or _redis_loop_id != loop_id:
+        _redis_http = httpx.AsyncClient(
+            timeout=httpx.Timeout(8.0, connect=4.0),
+            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+        )
+        _redis_loop_id = loop_id
     return _redis_http
+
+
+async def close_voices_http() -> None:
+    global _redis_http, _redis_loop_id
+    if _redis_http and not _redis_http.is_closed:
+        try:
+            await _redis_http.aclose()
+        except Exception:
+            pass
+    _redis_http = None
+    _redis_loop_id = None
 
 
 async def _redis_cmd(*args: str) -> tuple[bool, object]:
@@ -459,8 +481,20 @@ async def _redis_cmd(*args: str) -> tuple[bool, object]:
     return False, None
 
 
+async def _persist_usage_stats_hash() -> bool:
+    """بازنویسی کامل Hash آمار (فقط هنگام بازیابی بکاپ یا مهاجرت اولیه از کلید قدیمی)"""
+    await _redis_cmd("DEL", STATS_HASH_REDIS_KEY)
+    if not _usage_stats:
+        return True
+    flat_args: list[str] = ["HSET", STATS_HASH_REDIS_KEY]
+    for k, v in _usage_stats.items():
+        flat_args.extend([str(k), str(max(0, int(v)))])
+    ok, _ = await _redis_cmd(*flat_args)
+    return ok
+
+
 async def ensure_voices_loaded() -> None:
-    """بارگذاری هم‌زمان کاتالوگ گوینده‌ها و آمار محبوبیت از Upstash Redis"""
+    """بارگذاری هم‌زمان کاتالوگ گوینده‌ها و آمار محبوبیت اتمیک از Upstash Redis"""
     global _catalog_loaded_from_redis, _usage_stats
     if _catalog_loaded_from_redis:
         return
@@ -468,11 +502,12 @@ async def ensure_voices_loaded() -> None:
         _catalog_loaded_from_redis = True
         return
 
-    (ok_cat, raw_cat), (ok_stats, raw_stats) = await asyncio.gather(
+    (ok_cat, raw_cat), (ok_h, raw_hash), (ok_leg, raw_legacy) = await asyncio.gather(
         _redis_cmd("GET", CATALOG_REDIS_KEY),
-        _redis_cmd("GET", STATS_REDIS_KEY),
+        _redis_cmd("HGETALL", STATS_HASH_REDIS_KEY),
+        _redis_cmd("GET", LEGACY_STATS_REDIS_KEY),
     )
-    if not ok_cat and not ok_stats:
+    if not ok_cat and not ok_h and not ok_leg:
         return
 
     _catalog_loaded_from_redis = True
@@ -489,13 +524,25 @@ async def ensure_voices_loaded() -> None:
         except Exception as exc:
             logger.warning("خطا در پردازش کاتالوگ Redis: %s", exc)
 
-    if ok_stats and isinstance(raw_stats, str) and raw_stats.strip():
+    parsed_hash: dict[str, int] = {}
+    if ok_h and isinstance(raw_hash, list) and len(raw_hash) >= 2:
+        for i in range(0, len(raw_hash) - 1, 2):
+            try:
+                parsed_hash[str(raw_hash[i])] = max(0, int(raw_hash[i + 1]))
+            except (TypeError, ValueError):
+                pass
+
+    if parsed_hash:
+        _usage_stats = parsed_hash
+    elif ok_leg and isinstance(raw_legacy, str) and raw_legacy.strip():
         try:
-            parsed_stats = json.loads(raw_stats)
-            if isinstance(parsed_stats, dict):
+            parsed_stats = json.loads(raw_legacy)
+            if isinstance(parsed_stats, dict) and parsed_stats:
                 _usage_stats = {str(k): max(0, int(v)) for k, v in parsed_stats.items()}
+                # مهاجرت یک‌باره و بدون افت داده به Hash اتمیک
+                await _persist_usage_stats_hash()
         except Exception as exc:
-            logger.warning("خطا در پردازش آمار گوینده‌ها: %s", exc)
+            logger.warning("خطا در پردازش آمار قدیمی گوینده‌ها: %s", exc)
 
 
 async def persist_catalog() -> bool:
@@ -508,16 +555,14 @@ async def persist_catalog() -> bool:
     return ok
 
 
-async def persist_usage_stats() -> bool:
-    ok, _ = await _redis_cmd("SET", STATS_REDIS_KEY, json.dumps(_usage_stats, ensure_ascii=False))
-    return ok
-
-
 async def record_voice_usage(voice_key: str) -> None:
+    """افزایش اتمیک آمار محبوبیت گوینده با HINCRBY (بدون Race Condition و بدون بازنویسی کل JSON)"""
     if voice_key not in _voice_by_key:
         return
     _usage_stats[voice_key] = int(_usage_stats.get(voice_key, 0)) + 1
-    await persist_usage_stats()
+    ok, new_val = await _redis_cmd("HINCRBY", STATS_HASH_REDIS_KEY, str(voice_key), "1")
+    if ok and isinstance(new_val, int):
+        _usage_stats[voice_key] = max(_usage_stats[voice_key], new_val)
 
 
 # ==============================================================================
@@ -806,7 +851,7 @@ async def restore_catalog_from_backup_bytes(raw_bytes: bytes) -> tuple[bool, str
     _set_catalog_memory(valid, def_g, ps)
     if isinstance(stats_raw, dict):
         _usage_stats = {str(k): max(0, int(v)) for k, v in stats_raw.items()}
-        await persist_usage_stats()
+        await _persist_usage_stats_hash()
 
     saved = await persist_catalog()
     suffix = "" if saved else " (هشدار: خطای Redis)"
@@ -814,11 +859,19 @@ async def restore_catalog_from_backup_bytes(raw_bytes: bytes) -> tuple[bool, str
 
 
 # ==============================================================================
-# تنظیمات صوتی هر کاربر در Redis
+# تنظیمات صوتی هر کاربر در Redis (با کش LRU در RAM)
 # ==============================================================================
+def _put_prefs_cache(user_id: int, prefs: dict) -> None:
+    _prefs_cache[user_id] = prefs
+    _prefs_cache.move_to_end(user_id)
+    while len(_prefs_cache) > MAX_PREFS_CACHE:
+        _prefs_cache.popitem(last=False)
+
+
 async def get_user_voice_prefs(user_id: int) -> dict:
     await ensure_voices_loaded()
     if user_id in _prefs_cache:
+        _prefs_cache.move_to_end(user_id)
         return _normalize_prefs(_prefs_cache[user_id])
 
     _, raw = await _redis_cmd("GET", f"octa:vprefs:{user_id}")
@@ -828,14 +881,14 @@ async def get_user_voice_prefs(user_id: int) -> dict:
             prefs = _normalize_prefs(json.loads(raw))
         except Exception:
             pass
-    _prefs_cache[user_id] = prefs
+    _put_prefs_cache(user_id, prefs)
     return dict(prefs)
 
 
 async def save_user_voice_prefs(user_id: int, prefs: dict) -> dict:
     await ensure_voices_loaded()
     norm = _normalize_prefs(prefs)
-    _prefs_cache[user_id] = norm
+    _put_prefs_cache(user_id, norm)
     await _redis_cmd("SET", f"octa:vprefs:{user_id}", json.dumps(norm, ensure_ascii=False))
     return dict(norm)
 
@@ -881,7 +934,7 @@ async def record_user_recent_voice(user_id: int, voice_key: str) -> None:
 
 
 # ==============================================================================
-# کش نمونه صداها (حساس به تغییر آیدی و تغییر متن نمونه)
+# کش نمونه صداها (حساس به تغییر آیدی و تغییر متن نمونه + LRU در RAM)
 # ==============================================================================
 def _sample_cache_key(voice: dict) -> str:
     ref = (voice.get("reference_id") or "").strip()
@@ -889,14 +942,22 @@ def _sample_cache_key(voice: dict) -> str:
     return f"octa:vsample:{ref or voice['key']}:{txt_hash}"
 
 
+def _put_sample_cache(ckey: str, file_id: str) -> None:
+    _sample_cache[ckey] = file_id
+    _sample_cache.move_to_end(ckey)
+    while len(_sample_cache) > MAX_SAMPLE_CACHE:
+        _sample_cache.popitem(last=False)
+
+
 async def get_sample_file_id(voice: dict) -> str | None:
     ckey = _sample_cache_key(voice)
     if ckey in _sample_cache:
+        _sample_cache.move_to_end(ckey)
         return _sample_cache[ckey]
     _, res = await _redis_cmd("GET", ckey)
     if isinstance(res, str) and res.strip():
-        _sample_cache[ckey] = res.strip()
-        return _sample_cache[ckey]
+        _put_sample_cache(ckey, res.strip())
+        return res.strip()
     return None
 
 
@@ -904,7 +965,7 @@ async def save_sample_file_id(voice: dict, file_id: str) -> None:
     if not file_id:
         return
     ckey = _sample_cache_key(voice)
-    _sample_cache[ckey] = file_id
+    _put_sample_cache(ckey, file_id)
     await _redis_cmd("SET", ckey, file_id)
 
 
