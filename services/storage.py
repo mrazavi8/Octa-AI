@@ -1,7 +1,8 @@
+import asyncio
 import datetime
 import json
 import logging
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 
 import httpx
 
@@ -15,14 +16,18 @@ UPSTASH_TOKEN = clean_env("UPSTASH_REDIS_REST_TOKEN")
 TEHRAN_TZ = datetime.timezone(datetime.timedelta(hours=3, minutes=30))
 USERS_KEY = "octa:users"
 HISTORY_TTL_SECONDS = 7 * 86400  # نگهداری حافظه چت هر کاربر تا ۷ روز پس از آخرین پیام
+MAX_MEM_HISTORIES = 2000
+MAX_MEM_USERS = 10000
 
-# کش پرسرعت در RAM و پشتیبان در صورت اختلال لحظه‌ای Redis
-_mem_users: set[int] = set()
+# کش پرسرعت LRU در RAM و پشتیبان در صورت اختلال لحظه‌ای Redis
+_mem_users: OrderedDict[int, None] = OrderedDict()
 _mem_daily_usage: dict[tuple[int, str, str], int] = defaultdict(int)
-_mem_histories: dict[int, deque] = {}
+_mem_histories: OrderedDict[int, deque] = OrderedDict()
 _loaded_histories: set[int] = set()
+_user_locks: OrderedDict[int, asyncio.Lock] = OrderedDict()
 _redis_last_ok: bool | None = None
 _redis_http: httpx.AsyncClient | None = None
+_redis_loop_id: int | None = None
 
 
 def is_redis_configured() -> bool:
@@ -35,13 +40,42 @@ def _today_tehran() -> str:
 
 def _get_redis_http() -> httpx.AsyncClient:
     """کلاینت پایدار Keep-Alive برای کاهش زمان ارتباط با Upstash Redis"""
-    global _redis_http
-    if _redis_http is None or _redis_http.is_closed:
+    global _redis_http, _redis_loop_id
+    loop_id = id(asyncio.get_running_loop())
+    if _redis_http is None or _redis_http.is_closed or _redis_loop_id != loop_id:
         _redis_http = httpx.AsyncClient(
             timeout=httpx.Timeout(8.0, connect=4.0),
             limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
         )
+        _redis_loop_id = loop_id
     return _redis_http
+
+
+async def close_storage_http() -> None:
+    global _redis_http, _redis_loop_id
+    if _redis_http and not _redis_http.is_closed:
+        try:
+            await _redis_http.aclose()
+        except Exception:
+            pass
+    _redis_http = None
+    _redis_loop_id = None
+
+
+def get_user_history_lock(user_id: int) -> asyncio.Lock:
+    """قفل سبک به ازای هر کاربر برای جلوگیری از Race Condition در ذخیره تاریخچه"""
+    lock = _user_locks.get(user_id)
+    if lock is not None:
+        _user_locks.move_to_end(user_id)
+        return lock
+    lock = asyncio.Lock()
+    _user_locks[user_id] = lock
+    while len(_user_locks) > MAX_MEM_HISTORIES:
+        old_uid, old_lock = next(iter(_user_locks.items()))
+        if old_lock.locked():
+            break
+        _user_locks.pop(old_uid, None)
+    return lock
 
 
 async def _redis_cmd(*args):
@@ -77,21 +111,26 @@ def get_storage_status() -> str:
 
 async def register_user(user_id: int) -> None:
     """ثبت دائمی آیدی کاربر برای ارسال همگانی (فقط یک‌بار در هر نشست بدون تأخیر تکراری)"""
-    if not user_id or user_id in _mem_users:
+    if not user_id:
         return
-    _mem_users.add(user_id)
+    if user_id in _mem_users:
+        _mem_users.move_to_end(user_id)
+        return
+    _mem_users[user_id] = None
+    while len(_mem_users) > MAX_MEM_USERS:
+        _mem_users.popitem(last=False)
     await _redis_cmd("SADD", USERS_KEY, str(user_id))
 
 
 async def remove_user(user_id: int) -> None:
     """حذف کاربری که ربات را بلاک کرده از لیست ارسال همگانی"""
-    _mem_users.discard(user_id)
+    _mem_users.pop(user_id, None)
     await _redis_cmd("SREM", USERS_KEY, str(user_id))
 
 
 async def get_all_users() -> list[int]:
     """دریافت لیست کامل آیدی کاربران ثبت‌شده"""
-    users: set[int] = set(_mem_users)
+    users: set[int] = set(_mem_users.keys())
     res = await _redis_cmd("SMEMBERS", USERS_KEY)
     if isinstance(res, list):
         for item in res:
@@ -111,65 +150,77 @@ async def get_users_count() -> int:
 
 
 def _prune_mem_histories() -> None:
-    """جلوگیری از رشد بی‌رویه حافظه RAM در تعداد کاربران بالا"""
-    if len(_mem_histories) > 2000:
-        oldest_uid = next(iter(_mem_histories))
-        _mem_histories.pop(oldest_uid, None)
+    """حفظ سیاست LRU واقعی و جلوگیری از رشد بی‌رویه حافظه RAM"""
+    while len(_mem_histories) > MAX_MEM_HISTORIES:
+        oldest_uid, _ = _mem_histories.popitem(last=False)
         _loaded_histories.discard(oldest_uid)
 
 
 async def load_user_history(user_id: int) -> deque:
-    """بارگذاری حافظه گفت‌وگو تا سقف MAX_HISTORY (فقط اولین بار از Redis و سپس از کش RAM)"""
+    """بارگذاری حافظه گفت‌وگو تا سقف MAX_HISTORY (اولین بار از Redis و سپس از کش LRU در RAM)"""
     if user_id in _loaded_histories and user_id in _mem_histories:
+        _mem_histories.move_to_end(user_id)
         return _mem_histories[user_id]
 
-    _prune_mem_histories()
-    dq: deque = _mem_histories.get(user_id) or deque(maxlen=MAX_HISTORY)
-    _mem_histories[user_id] = dq
-    _loaded_histories.add(user_id)
+    async with get_user_history_lock(user_id):
+        if user_id in _loaded_histories and user_id in _mem_histories:
+            _mem_histories.move_to_end(user_id)
+            return _mem_histories[user_id]
 
-    raw = await _redis_cmd("GET", f"octa:hist:{user_id}")
-    if isinstance(raw, str) and raw.strip():
-        try:
-            items = json.loads(raw)
-            if isinstance(items, list):
-                restored = deque(maxlen=MAX_HISTORY)
-                for item in items[-MAX_HISTORY:]:
-                    if (
-                        isinstance(item, dict)
-                        and item.get("role") in ("user", "assistant")
-                        and isinstance(item.get("content"), str)
-                    ):
-                        restored.append({"role": item["role"], "content": item["content"]})
-                _mem_histories[user_id] = restored
-                return restored
-        except Exception as exc:
-            logger.warning("Failed to parse Redis history for %s: %s", user_id, exc)
-    return dq
+        dq: deque = _mem_histories.get(user_id) or deque(maxlen=MAX_HISTORY)
+        _mem_histories[user_id] = dq
+        _mem_histories.move_to_end(user_id)
+        _loaded_histories.add(user_id)
+        _prune_mem_histories()
+
+        raw = await _redis_cmd("GET", f"octa:hist:{user_id}")
+        if isinstance(raw, str) and raw.strip():
+            try:
+                items = json.loads(raw)
+                if isinstance(items, list):
+                    restored = deque(maxlen=MAX_HISTORY)
+                    for item in items[-MAX_HISTORY:]:
+                        if (
+                            isinstance(item, dict)
+                            and item.get("role") in ("user", "assistant")
+                            and isinstance(item.get("content"), str)
+                        ):
+                            restored.append({"role": item["role"], "content": item["content"]})
+                    _mem_histories[user_id] = restored
+                    _mem_histories.move_to_end(user_id)
+                    return restored
+            except Exception as exc:
+                logger.warning("Failed to parse Redis history for %s: %s", user_id, exc)
+        return dq
 
 
 async def save_user_history(user_id: int, items: list[dict]) -> None:
-    """ذخیره دائمی تاریخچه گفت‌وگو در Upstash Redis در پس‌زمینه"""
+    """ذخیره دائمی و ایمن تاریخچه گفت‌وگو در Upstash Redis بدون تداخل هم‌زمانی"""
     if not user_id or not is_redis_configured():
         return
-    compact = []
-    for item in items[-MAX_HISTORY:]:
-        role = item.get("role")
-        content = item.get("content")
-        if role in ("user", "assistant") and isinstance(content, str):
-            limit = 2500 if role == "user" else 3500
-            compact.append({"role": role, "content": content[:limit]})
-    payload = json.dumps(compact, ensure_ascii=False)
-    await _redis_cmd("SET", f"octa:hist:{user_id}", payload, "EX", HISTORY_TTL_SECONDS)
+    async with get_user_history_lock(user_id):
+        snapshot = list(items)[-MAX_HISTORY:]
+        compact = []
+        for item in snapshot:
+            role = item.get("role")
+            content = item.get("content")
+            if role in ("user", "assistant") and isinstance(content, str):
+                limit = 2500 if role == "user" else 3500
+                compact.append({"role": role, "content": content[:limit]})
+        payload = json.dumps(compact, ensure_ascii=False)
+        await _redis_cmd("SET", f"octa:hist:{user_id}", payload, "EX", HISTORY_TTL_SECONDS)
 
 
 async def clear_user_history(user_id: int) -> None:
     """پاک کردن کامل حافظه گفت‌وگوی کاربر از RAM و Upstash Redis"""
     if not user_id:
         return
-    _mem_histories[user_id] = deque(maxlen=MAX_HISTORY)
-    _loaded_histories.add(user_id)
-    await _redis_cmd("DEL", f"octa:hist:{user_id}")
+    async with get_user_history_lock(user_id):
+        _mem_histories[user_id] = deque(maxlen=MAX_HISTORY)
+        _mem_histories.move_to_end(user_id)
+        _loaded_histories.add(user_id)
+        _prune_mem_histories()
+        await _redis_cmd("DEL", f"octa:hist:{user_id}")
 
 
 async def check_and_increment_quota(user_id: int, feature: str, limit: int) -> tuple[bool, int]:
