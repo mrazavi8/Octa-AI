@@ -77,10 +77,8 @@ TOOKEN_IMAGE_MODEL = clean_env("TOOKEN_IMAGE_MODEL", "gpt-image-2.5-sunburst")
 
 GEMINI_API_KEY = clean_api_key("GEMINI_API_KEY")
 GROQ_API_KEY = clean_api_key("GROQ_API_KEY")
-OPENROUTER_API_KEY = clean_api_key("OPENROUTER_API_KEY")
 CLOUDFLARE_ACCOUNT_ID = clean_env("CLOUDFLARE_ACCOUNT_ID")
 CLOUDFLARE_API_TOKEN = clean_api_key("CLOUDFLARE_API_TOKEN")
-HF_TOKEN = clean_api_key("HF_TOKEN")
 BLAZE_API_KEY = clean_api_key("BLAZE_API_KEY")
 
 # --- تنظیمات اختصاصی Fish Audio TTS (پشتیبانی از چند کلید چرخشی) ---
@@ -91,12 +89,11 @@ FISH_VOICE_MALE = clean_env("FISH_VOICE_MALE", "")
 
 # --- مدل‌های چندرسانه‌ای ---
 GROQ_STT_MODEL = clean_env("GROQ_STT_MODEL", "whisper-large-v3-turbo")
-GROQ_ROUTER_MODEL = clean_env("GROQ_ROUTER_MODEL", "openai/gpt-oss-20b")
-GEMINI_AUDIO_MODEL = clean_env("GEMINI_AUDIO_MODEL", "gemini-flash-latest")
+GROQ_ROUTER_MODEL = clean_env("GROQ_ROUTER_MODEL", "llama-3.3-70b-versatile")
+GEMINI_AUDIO_MODEL = clean_env("GEMINI_AUDIO_MODEL", "gemini-2.5-flash")
 CF_TXT2IMG_MODEL = clean_env("CF_TXT2IMG_MODEL", "@cf/black-forest-labs/flux-1-schnell")
 CF_IMG2IMG_MODEL = clean_env("CF_IMG2IMG_MODEL", "@cf/black-forest-labs/flux-2-dev")
 BLAZE_IMAGE_MODEL = clean_env("BLAZE_IMAGE_MODEL", "free/gpt-image-2")
-HF_MUSIC_SPACE = clean_env("HF_MUSIC_SPACE", "ACE-Music/Ace-Step-v1.5")
 
 DEFAULT_SYSTEM_PROMPT = (
     f"تو مدل هوش مصنوعی اختصاصی مجموعه «{BRAND_NAME}» ({BRAND_BIO}) هستی که به‌طور اختصاصی توسط تیم {BRAND_NAME} توسعه داده شده‌ای.\n\n"
@@ -165,9 +162,9 @@ if GROQ_API_KEY:
         "models": build_model_list(
             "GROQ_MODEL",
             [
-                "qwen/qwen3.8-27b",
-                "openai/gpt-oss-20b",
+                "llama-3.3-70b-versatile",
                 "openai/gpt-oss-120b",
+                "openai/gpt-oss-20b",
             ],
         ),
     })
