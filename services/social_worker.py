@@ -1,15 +1,14 @@
 """
 ماژول کلاینت اتصال @AIOctabot به میکروسرویس Octa-Downloader (Worker API).
 
-نسخه کامل ارتقایافته و اصلاح‌شده:
+نسخه کامل ارتقایافته (گام ۵ از ۵):
+- هماهنگ با مدل کردیت ثابت، تنظیمات زنده پنل /panel و دستور /credits
+- پشتیبانی از دکمه‌های تفکیک‌شده 720p (soc_720:)، 1080p (soc_1080:) و MP3 یوتیوب (soc_mp3:)
+- نمایش کارت صوتی تمیز برای ویدیوهای طولانی یوتیوب (>25 دقیقه یا 480p بالای 50MB)
+- پشتیبانی از ارسال فایل‌های سنگین 50 تا 350 مگابایت از کانال پل (MTProto) + Timeout 330 ثانیه‌ای
+- بازگشت خودکار کردیت (/api/credits/refund) در صورت خطای ارسال در تلگرام یا نیاز به تلاش مجدد
 - رفع قطعی خطای Failed to get http url content با Fallback آپلود مستقیم فایل (Multipart تا ۵۰ مگابایت)
-- کارت پیشرفت زنده (دانلود، ادغام کیفیت، آپلود به تلگرام) با polling از /api/job/{job_id}
-- دکمه «❌ لغو عملیات» (soc_cancel:) با توقف آنی روی سرور دانلودر و کلاینت
-- پشتیبانی از کیفیت پیش‌فرض 480p و دکمه «✨ دریافت با کیفیت بالاتر» (soc_hd: → 1080p/720p) با کش مجزا
-- هماهنگ با معماری درخواستی هوشمند ۳حالته موزیک (official / detect / none) و کیبورد متوازن ۵۰/۵۰
-- پشتیبانی از ریپلای دستی روی لینک یا ویدیوهای ارسالی ربات با force_audio_scan=True
-- بیدار کردن خودکار سرور دانلودر در حالت App Sleeping (Retry هوشمند روی 502/503/504)
-- ارسال اسلایدشو با sendRichMessage بومی تلگرام + Fallback قطعی به sendMediaGroup
+- کارت پیشرفت زنده (دانلود، ادغام کیفیت، تبدیل MP3، آپلود به تلگرام) با دکمه «❌ لغو عملیات»
 """
 
 from __future__ import annotations
@@ -22,7 +21,7 @@ import os
 import re
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import httpx
 from telegram import (
@@ -48,13 +47,26 @@ except ImportError:
 
 
 # =========================================================
-# ۱. تنظیمات اتصال، آستانه هوشمند موزیک و الگوهای تشخیص
+# ۱. تنظیمات اتصال، ادمین‌ها، آستانه هوشمند موزیک و الگوهای تشخیص
 # =========================================================
 
 BOT_TAG = "main"
 SMART_MUSIC_MAX_DURATION_SEC = 90
 SOCIAL_CACHE_TTL = int(os.getenv("SOCIAL_CACHE_TTL_SECONDS", str(30 * 86400)))
 MUSIC_CACHE_TTL = int(os.getenv("MUSIC_CACHE_TTL_SECONDS", str(60 * 86400)))
+
+DEFAULT_CREDIT_SETTINGS: Dict[str, Any] = {
+    "daily_credits": 4,
+    "cost_720": 1,
+    "cost_1080": 2,
+    "cost_long_mp3": 1,
+    "mp3_free_max_min": 20,
+    "max_mp3_min": 90,
+    "max_720_min": 25,
+    "max_720_mb": 180,
+    "max_1080_min": 15,
+    "max_1080_mb": 250,
+}
 
 SOCIAL_URL_RE = re.compile(
     r"(https?://(?:www\.|m\.|mobile\.|vt\.|vm\.|d\.)?"
@@ -78,6 +90,29 @@ _http_loop_id: Optional[int] = None
 _cancelled_jobs: Dict[str, float] = {}
 
 
+def _parse_admin_ids() -> Set[int]:
+    admins: Set[int] = set()
+    for var_name in ("ADMIN_USER_ID", "ADMIN_ID", "OWNER_ID", "ADMIN_USER_IDS", "ADMIN_IDS"):
+        raw = os.getenv(var_name, "").strip()
+        if not raw:
+            continue
+        for part in re.split(r"[,\s]+", raw):
+            try:
+                val = int(part.strip())
+                if val:
+                    admins.add(val)
+            except ValueError:
+                continue
+    return admins
+
+
+_ADMIN_IDS: Set[int] = _parse_admin_ids()
+
+
+def _is_admin_user(user_id: int) -> bool:
+    return bool(user_id and user_id in _ADMIN_IDS)
+
+
 def _worker_url() -> str:
     return os.getenv("DOWNLOADER_WORKER_URL", "").strip().rstrip("/")
 
@@ -91,11 +126,48 @@ def _brand_tag() -> str:
     return tag if tag.startswith("@") else f"@{tag}"
 
 
-def _brand_footer(quality_height: int = 0, is_hd: bool = False) -> str:
-    if is_hd:
+def _normalize_quality(quality: str) -> str:
+    q = (quality or "standard").strip().lower()
+    if q in ("480", "std", "default", ""):
+        return "standard"
+    if q in ("720", "720p"):
+        return "720"
+    if q in ("1080", "1080p"):
+        return "1080"
+    if q in ("mp3", "audio"):
+        return "mp3"
+    if q == "hd":
+        return "hd"
+    return "standard"
+
+
+def _brand_footer(
+    quality: str = "standard",
+    quality_height: int = 0,
+    credits_info: Optional[Dict[str, Any]] = None,
+) -> str:
+    q = _normalize_quality(quality)
+    lines: List[str] = []
+
+    if q == "1080":
+        lines.append("💎 نسخه باکیفیت (1080p)")
+    elif q == "720":
+        lines.append("🎬 نسخه باکیفیت (720p)")
+    elif q == "hd":
         q_txt = f" ({quality_height}p)" if quality_height > 0 else ""
-        return f"✨ نسخه باکیفیت{q_txt}\n📥 دانلود شده توسط {_brand_tag()}"
-    return f"📥 دانلود شده توسط {_brand_tag()}"
+        lines.append(f"✨ نسخه باکیفیت{q_txt}")
+    elif q == "mp3":
+        lines.append("🎧 فایل صوتی MP3")
+
+    lines.append(f"📥 دانلود شده توسط {_brand_tag()}")
+
+    cinfo = credits_info or {}
+    if cinfo and int(cinfo.get("cost") or 0) > 0 and not bool(cinfo.get("is_admin")):
+        rem_total = int(cinfo.get("remaining_daily") or 0) + int(cinfo.get("remaining_bonus") or 0)
+        daily_lim = int(cinfo.get("daily_limit") or 4)
+        lines.append(f"🔋 کردیت باقی‌مانده امروز: {rem_total} از {daily_lim}")
+
+    return "\n".join(lines)
 
 
 def is_worker_configured() -> bool:
@@ -142,6 +214,8 @@ def _is_original_audio_label(title: str) -> bool:
 def _resolve_music_button_mode(source: Optional[Dict[str, Any]]) -> str:
     if not isinstance(source, dict):
         return "none"
+    if str(source.get("platform") or "").lower() == "youtube":
+        return "none"
 
     saved_mode = str(source.get("music_button_mode") or "").strip().lower()
     if saved_mode in ("official", "detect", "none"):
@@ -167,7 +241,7 @@ def _get_http() -> httpx.AsyncClient:
     if _http_client is None or _http_client.is_closed or _http_loop_id != loop_id:
         _http_client = httpx.AsyncClient(
             http2=_HTTP2_AVAILABLE,
-            timeout=httpx.Timeout(180.0, connect=15.0),
+            timeout=httpx.Timeout(340.0, connect=15.0),
             limits=httpx.Limits(max_connections=30, max_keepalive_connections=10),
         )
         _http_loop_id = loop_id
@@ -268,10 +342,24 @@ async def resolve_url_from_reply_message(reply_msg: Optional[Message]) -> Option
 
     markup = reply_msg.reply_markup
     if markup and getattr(markup, "inline_keyboard", None):
+        prefixes = (
+            "soc_cap:",
+            "soc_rec:",
+            "soc_hd:",
+            "soc_720:",
+            "soc_1080:",
+            "soc_mp3:",
+            "cap:",
+            "rec:",
+            "hd:",
+            "q720:",
+            "q1080:",
+            "mp3:",
+        )
         for row in markup.inline_keyboard:
             for btn in row:
                 cb = str(getattr(btn, "callback_data", "") or "")
-                if cb.startswith(("soc_cap:", "soc_rec:", "soc_hd:", "cap:", "rec:", "hd:")):
+                if cb.startswith(prefixes):
                     url_hash = cb.split(":", 1)[1].strip()
                     resolved = await _resolve_url_by_hash(url_hash)
                     if resolved:
@@ -280,14 +368,14 @@ async def resolve_url_from_reply_message(reply_msg: Optional[Message]) -> Option
 
 
 # =========================================================
-# ۳. فراخوانی Worker API با بیدار کردن خودکار و Polling پیشرفت زنده
+# ۳. فراخوانی Worker API با بیدار کردن خودکار، Refund و Polling پیشرفت
 # =========================================================
 
 async def _call_worker(
     method: str,
     path: str,
     payload: Optional[Dict[str, Any]] = None,
-    timeout: float = 165.0,
+    timeout: float = 180.0,
 ) -> Dict[str, Any]:
     base = _worker_url()
     secret = _worker_secret()
@@ -346,14 +434,47 @@ async def _call_worker(
     return {"ok": False, "error": "سرور دانلودر در دسترس نیست."}
 
 
+async def _refund_credits_on_worker(credits_info: Optional[Dict[str, Any]]) -> None:
+    """بازگشت خودکار کردیت در صورت خطای ارسال نهایی به تلگرام."""
+    if not credits_info or bool(credits_info.get("is_admin")):
+        return
+    uid = int(credits_info.get("user_id") or 0)
+    daily_sp = int(credits_info.get("daily_spent") or 0)
+    bonus_sp = int(credits_info.get("bonus_spent") or 0)
+    date_str = str(credits_info.get("date_str") or "")
+    if not uid or not date_str or (daily_sp <= 0 and bonus_sp <= 0):
+        return
+    try:
+        await _call_worker(
+            "POST",
+            "/api/credits/refund",
+            payload={
+                "user_id": uid,
+                "date_str": date_str,
+                "daily_spent": daily_sp,
+                "bonus_spent": bonus_sp,
+            },
+            timeout=10.0,
+        )
+    except Exception:
+        pass
+
+
 def _build_cancel_keyboard(job_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [[InlineKeyboardButton("❌ لغو عملیات", callback_data=f"soc_cancel:{job_id}")]]
     )
 
 
-def _initial_progress_text(is_hd: bool = False) -> str:
-    q_tag = " (کیفیت بالا)" if is_hd else ""
+def _initial_progress_text(quality: str = "standard") -> str:
+    q = _normalize_quality(quality)
+    tag_map = {
+        "1080": " (1080p)",
+        "720": " (720p)",
+        "hd": " (کیفیت بالا)",
+        "mp3": " (MP3)",
+    }
+    q_tag = tag_map.get(q, "")
     return f"🔍 در حال تحلیل لینک و آماده‌سازی{q_tag}...\n▰▱▱▱▱▱▱▱▱▱ 8%"
 
 
@@ -409,33 +530,108 @@ async def _poll_worker_progress(
 
 
 # =========================================================
-# ۴. ساخت کیبورد متوازن ۵۰/۵۰ + دکمه کیفیت بالاتر و ابزارهای file_id
+# ۴. ساخت کیبورد شیشه‌ای منظم (720p / 1080p / MP3 / موزیک / کپشن)
 # =========================================================
+
+def _cost_tag_fa(cost: int) -> str:
+    return "رایگان" if cost <= 0 else f"{cost} کردیت"
+
+
+def _compute_cost_from_settings(
+    settings: Optional[Dict[str, Any]], action_kind: str, duration_sec: int = 0
+) -> int:
+    s = {**DEFAULT_CREDIT_SETTINGS, **(settings or {})}
+    k = (action_kind or "").strip().lower()
+    if k == "720":
+        return int(s.get("cost_720", 1))
+    if k in ("1080", "hd"):
+        return int(s.get("cost_1080", 2))
+    if k == "mp3":
+        free_sec = int(s.get("mp3_free_max_min", 20)) * 60
+        if duration_sec <= 0 or duration_sec <= free_sec:
+            return 0
+        return int(s.get("cost_long_mp3", 1))
+    return 0
+
 
 def _build_inline_keyboard(
     url_hash: str,
     has_caption: bool,
     music_button_mode: str = "none",
-    has_higher_quality: bool = False,
-    hd_target_height: int = 0,
-    is_hd: bool = False,
+    current_quality: str = "standard",
+    duration_sec: int = 0,
+    can_720: bool = False,
+    can_1080: bool = False,
+    can_mp3: bool = False,
+    audio_only_card: bool = False,
+    cached_flags: Optional[Dict[str, bool]] = None,
+    settings: Optional[Dict[str, Any]] = None,
 ) -> Optional[InlineKeyboardMarkup]:
     """
-    چیدمان مدرن و هم‌وزن:
-    - ردیف ۱ (۵۰/۵۰): سمت چپ دکمه موزیک (soc_rec:) | سمت راست «📝 دریافت کپشن» (soc_cap:)
-    - ردیف ۲ (در صورت وجود نسخه 1080p یا 720p): «✨ دریافت با کیفیت بالاتر (1080p/720p)» (soc_hd:)
+    چیدمان یکپارچه و هماهنگ با @octadownloaderbot و پنل /panel:
+    - کارت ویدیوهای طولانی: ردیف ۱ دکمه تمام‌عرض MP3 + دکمه‌های مجاز 720p/1080p + کپشن
+    - یوتیوب عادی: ردیف ۱ (۵۰/۵۰): MP3 | کپشن  —  ردیف ۲ (۵۰/۵۰): 720p | 1080p
+    - اینستاگرام و سایر شبکه‌ها: ردیف ۱ (۵۰/۵۰): موزیک | کپشن
     """
+    q_cur = _normalize_quality(current_quality)
+    c_flags = cached_flags or {}
     rows: List[List[InlineKeyboardButton]] = []
-    row1: List[InlineKeyboardButton] = []
 
-    if music_button_mode == "official":
-        row1.append(
-            InlineKeyboardButton("🎵 دانلود موزیک", callback_data=f"soc_rec:{url_hash}")
+    mp3_cost = _compute_cost_from_settings(settings, "mp3", duration_sec=duration_sec)
+    cost_720 = _compute_cost_from_settings(settings, "720", duration_sec=duration_sec)
+    cost_1080 = _compute_cost_from_settings(settings, "1080", duration_sec=duration_sec)
+
+    def _mp3_btn(full_label: bool = False) -> InlineKeyboardButton:
+        bolt = "⚡ " if c_flags.get("has_mp3_cache") else ""
+        txt = (
+            f"{bolt}🎧 دانلود صوتی MP3 ({_cost_tag_fa(mp3_cost)})"
+            if full_label
+            else f"{bolt}🎧 MP3 ({_cost_tag_fa(mp3_cost)})"
         )
-    elif music_button_mode == "detect":
-        row1.append(
-            InlineKeyboardButton("🎵 تشخیص موزیک", callback_data=f"soc_rec:{url_hash}")
+        return InlineKeyboardButton(txt, callback_data=f"soc_mp3:{url_hash}")
+
+    def _720_btn() -> InlineKeyboardButton:
+        bolt = "⚡ " if c_flags.get("has_720_cache") else "🎬 "
+        return InlineKeyboardButton(
+            f"{bolt}720p ({_cost_tag_fa(cost_720)})",
+            callback_data=f"soc_720:{url_hash}",
         )
+
+    def _1080_btn() -> InlineKeyboardButton:
+        bolt = "⚡ " if c_flags.get("has_1080_cache") else "💎 "
+        return InlineKeyboardButton(
+            f"{bolt}1080p ({_cost_tag_fa(cost_1080)})",
+            callback_data=f"soc_1080:{url_hash}",
+        )
+
+    if audio_only_card:
+        if can_mp3:
+            rows.append([_mp3_btn(full_label=True)])
+        hd_row: List[InlineKeyboardButton] = []
+        if can_720:
+            hd_row.append(_720_btn())
+        if can_1080:
+            hd_row.append(_1080_btn())
+        if hd_row:
+            rows.append(hd_row)
+        if has_caption:
+            rows.append(
+                [InlineKeyboardButton("📝 دریافت کپشن", callback_data=f"soc_cap:{url_hash}")]
+            )
+        return InlineKeyboardMarkup(rows) if rows else None
+
+    row1: List[InlineKeyboardButton] = []
+    if can_mp3 and q_cur != "mp3":
+        row1.append(_mp3_btn(full_label=False))
+    else:
+        if music_button_mode == "official":
+            row1.append(
+                InlineKeyboardButton("🎵 دانلود موزیک", callback_data=f"soc_rec:{url_hash}")
+            )
+        elif music_button_mode == "detect":
+            row1.append(
+                InlineKeyboardButton("🎵 تشخیص موزیک", callback_data=f"soc_rec:{url_hash}")
+            )
 
     if has_caption:
         row1.append(
@@ -445,15 +641,16 @@ def _build_inline_keyboard(
     if row1:
         rows.append(row1)
 
-    if has_higher_quality and not is_hd:
-        hd_lbl = (
-            f"✨ دریافت با کیفیت بالاتر ({hd_target_height}p)"
-            if hd_target_height >= 720
-            else "✨ دریافت با کیفیت بالاتر"
-        )
-        rows.append(
-            [InlineKeyboardButton(hd_lbl, callback_data=f"soc_hd:{url_hash}")]
-        )
+    if q_cur in ("standard", "mp3"):
+        row2: List[InlineKeyboardButton] = []
+        if can_720:
+            row2.append(_720_btn())
+        if can_1080:
+            row2.append(_1080_btn())
+        if row2:
+            rows.append(row2)
+    elif q_cur == "720" and can_1080:
+        rows.append([_1080_btn()])
 
     return InlineKeyboardMarkup(rows) if rows else None
 
@@ -513,7 +710,7 @@ def _extract_slides_file_ids_from_rich_json(msg: Dict[str, Any]) -> List[Dict[st
 
 
 # =========================================================
-# ۵. ارسال رسانه (تکی، آپلود مستقیم بایت‌ها، اسلایدر بومی، آلبوم و کانال پل)
+# ۵. ارسال رسانه (تکی، آپلود مستقیم بایت‌ها، MP3، اسلایدر و کانال پل)
 # =========================================================
 
 async def _send_rich_slideshow_api(
@@ -673,6 +870,9 @@ async def _send_single_from_ref(
     width: int = 0,
     height: int = 0,
     duration: int = 0,
+    title: str = "",
+    performer: str = "",
+    parse_mode: Optional[str] = None,
 ) -> Tuple[bool, str, str]:
     try:
         if media_type == "photo":
@@ -680,17 +880,38 @@ async def _send_single_from_ref(
                 chat_id=chat_id,
                 photo=media_ref,
                 caption=caption[:1024],
+                parse_mode=parse_mode,
                 reply_markup=reply_markup,
                 reply_to_message_id=reply_to_id,
                 allow_sending_without_reply=True,
                 read_timeout=60.0,
                 write_timeout=60.0,
             )
+        elif media_type == "audio":
+            audio_kwargs: Dict[str, Any] = {
+                "chat_id": chat_id,
+                "audio": media_ref,
+                "caption": caption[:1024],
+                "parse_mode": parse_mode,
+                "reply_markup": reply_markup,
+                "reply_to_message_id": reply_to_id,
+                "allow_sending_without_reply": True,
+                "read_timeout": 120.0,
+                "write_timeout": 120.0,
+            }
+            if title:
+                audio_kwargs["title"] = title[:120]
+            if performer:
+                audio_kwargs["performer"] = performer[:120]
+            if duration:
+                audio_kwargs["duration"] = int(duration)
+            msg = await context.bot.send_audio(**audio_kwargs)
         else:
             kwargs: Dict[str, Any] = {
                 "chat_id": chat_id,
                 "video": media_ref,
                 "caption": caption[:1024],
+                "parse_mode": parse_mode,
                 "supports_streaming": True,
                 "reply_markup": reply_markup,
                 "reply_to_message_id": reply_to_id,
@@ -723,11 +944,15 @@ async def _send_single_via_bytes_fallback(
     width: int = 0,
     height: int = 0,
     duration: int = 0,
+    title: str = "",
+    performer: str = "",
+    filename: str = "",
+    parse_mode: Optional[str] = None,
     job_id: str = "",
 ) -> Tuple[bool, str, str]:
     """
-    پشتیبان قطعی برای خطای Failed to get http url content:
-    فایل را از temp_url سرور دانلودر دریافت کرده و مستقیماً به‌صورت Multipart به تلگرام آپلود می‌کند (تا ۵۰ مگابایت).
+    پشتیبان قطعی برای خطای Failed to get http url content و فایل‌های بالای ۱۹ مگابایت:
+    فایل را از temp_url سرور دانلودر گرفته و مستقیم به‌شکل Multipart به تلگرام آپلود می‌کند (تا ۵۰ مگابایت).
     """
     if not download_url or not download_url.startswith(("http://", "https://")):
         return False, "", "آدرس دانلود فایل موقت نامعتبر است (PUBLIC_BASE_URL را بررسی کنید)."
@@ -759,20 +984,42 @@ async def _send_single_via_bytes_fallback(
             msg = await context.bot.send_photo(
                 chat_id=chat_id,
                 photo=file_bytes,
-                filename="octa_photo.jpg",
+                filename=filename or "octa_photo.jpg",
                 caption=caption[:1024],
+                parse_mode=parse_mode,
                 reply_markup=reply_markup,
                 reply_to_message_id=reply_to_id,
                 allow_sending_without_reply=True,
                 read_timeout=120.0,
                 write_timeout=120.0,
             )
+        elif media_type == "audio":
+            audio_kwargs: Dict[str, Any] = {
+                "chat_id": chat_id,
+                "audio": file_bytes,
+                "filename": filename or "octa_audio.mp3",
+                "caption": caption[:1024],
+                "parse_mode": parse_mode,
+                "reply_markup": reply_markup,
+                "reply_to_message_id": reply_to_id,
+                "allow_sending_without_reply": True,
+                "read_timeout": 150.0,
+                "write_timeout": 150.0,
+            }
+            if title:
+                audio_kwargs["title"] = title[:120]
+            if performer:
+                audio_kwargs["performer"] = performer[:120]
+            if duration:
+                audio_kwargs["duration"] = int(duration)
+            msg = await context.bot.send_audio(**audio_kwargs)
         else:
             kwargs: Dict[str, Any] = {
                 "chat_id": chat_id,
                 "video": file_bytes,
-                "filename": "octa_video.mp4",
+                "filename": filename or "octa_video.mp4",
                 "caption": caption[:1024],
+                "parse_mode": parse_mode,
                 "supports_streaming": True,
                 "reply_markup": reply_markup,
                 "reply_to_message_id": reply_to_id,
@@ -882,7 +1129,7 @@ async def _deliver_slideshow_with_fallback(
 
 
 # =========================================================
-# ۶. هسته اجرای دانلود لینک (پشتیبانی از Live Progress، Cancel و HD)
+# ۶. هسته اجرای دانلود لینک (480p / 720p / 1080p / MP3 + Live Progress + Cancel)
 # =========================================================
 
 async def _execute_social_download(
@@ -891,16 +1138,20 @@ async def _execute_social_download(
     reply_to_id: Optional[int],
     raw_url: str,
     quality: str = "standard",
+    user_id: int = 0,
+    chat_type: str = "private",
 ) -> None:
-    is_hd = quality == "hd"
+    q = _normalize_quality(quality)
+    is_adm = _is_admin_user(user_id)
     job_id = uuid.uuid4().hex[:12]
 
     try:
-        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
+        action = ChatAction.UPLOAD_VOICE if q == "mp3" else ChatAction.UPLOAD_VIDEO
+        await context.bot.send_chat_action(chat_id=chat_id, action=action)
     except Exception:
         pass
 
-    init_text = _initial_progress_text(is_hd=is_hd)
+    init_text = _initial_progress_text(quality=q)
     status_msg = await context.bot.send_message(
         chat_id=chat_id,
         text=init_text,
@@ -923,6 +1174,8 @@ async def _execute_social_download(
             except asyncio.CancelledError:
                 pass
 
+    worker_timeout = 330.0 if q in ("720", "1080", "hd", "mp3") else 175.0
+
     try:
         data = await _call_worker(
             "POST",
@@ -932,81 +1185,231 @@ async def _execute_social_download(
                 "bot_tag": BOT_TAG,
                 "brand_tag": _brand_tag(),
                 "use_bridge": True,
-                "quality": quality,
+                "quality": q,
                 "job_id": job_id,
+                "user_id": int(user_id or 0),
+                "is_admin": is_adm,
+                "chat_type": chat_type or "private",
             },
-            timeout=165.0,
+            timeout=worker_timeout,
         )
 
-        if _is_job_cancelled(job_id) or data.get("cancelled"):
+        if data.get("cancelled") or _is_job_cancelled(job_id):
             await _stop_polling()
-            await _safe_edit(status_msg, "🚫 عملیات دانلود توسط شما لغو شد.")
+            cancel_txt = str(data.get("error") or "عملیات دانلود توسط شما لغو شد.")
+            if not cancel_txt.startswith("🚫"):
+                cancel_txt = f"🚫 {cancel_txt}"
+            await _safe_edit(status_msg, cancel_txt)
             return
 
         if not data.get("ok"):
             await _stop_polling()
+            err_kb = None
+            if isinstance(data.get("reply_markup"), dict):
+                try:
+                    err_kb = InlineKeyboardMarkup.de_json(data["reply_markup"], context.bot)
+                except Exception:
+                    err_kb = None
+            err_pm = ParseMode.HTML if str(data.get("parse_mode") or "").upper() == "HTML" else None
+            err_msg = str(data.get("error") or "دریافت محتوا از این لینک ناموفق بود.")
+            if not err_msg.startswith(("🔒", "⚠️", "🔋", "⏳", "❌", "🚫")):
+                err_msg = f"❌ {err_msg}"
+            await _safe_edit(status_msg, err_msg, parse_mode=err_pm, reply_markup=err_kb)
+            return
+
+        mode = str(data.get("mode") or "extracted")
+        url_hash = str(data.get("url_hash") or "")
+        cache_hash = str(
+            data.get("cache_hash") or (url_hash if q == "standard" else f"{url_hash}:{q}")
+        )
+        canonical_url = str(data.get("canonical_url") or raw_url)
+        credits_info: Dict[str, Any] = data.get("credits_info") or {}
+        settings_dict: Dict[str, Any] = data.get("settings") or DEFAULT_CREDIT_SETTINGS
+        cached_flags: Dict[str, bool] = data.get("cached_flags") or {}
+
+        # حالت ۰: کارت متنی صوتی برای ویدیوهای طولانی یوتیوب (>25 دقیقه یا 480p بالای 50MB)
+        if mode == "audio_only_card":
+            await _stop_polling()
+            card_html = str(data.get("card_text_html") or "🎧 این ویدیو به صورت فایل صوتی MP3 قابل دریافت است.")
+            kb_card = _build_inline_keyboard(
+                url_hash=url_hash,
+                has_caption=bool(data.get("caption")),
+                current_quality="standard",
+                duration_sec=int(data.get("max_video_duration") or 0),
+                can_720=bool(data.get("can_720")),
+                can_1080=bool(data.get("can_1080")),
+                can_mp3=bool(data.get("can_mp3")),
+                audio_only_card=True,
+                cached_flags=cached_flags,
+                settings=settings_dict,
+            )
             await _safe_edit(
-                status_msg, f"❌ {data.get('error') or 'دریافت محتوا از این لینک ناموفق بود.'}"
+                status_msg, card_html, parse_mode=ParseMode.HTML, reply_markup=kb_card
             )
             return
 
-        mode = data.get("mode") or "extracted"
-        url_hash = str(data.get("url_hash") or "")
-        cache_hash = str(data.get("cache_hash") or (f"{url_hash}:hd" if is_hd else url_hash))
-        canonical_url = str(data.get("canonical_url") or raw_url)
+        # حالت ۰-ب: فایل صوتی MP3 تازه تبدیل‌شده روی Worker
+        if mode == "mp3_ready" and isinstance(data.get("mp3"), dict):
+            await _stop_polling()
+            if _is_job_cancelled(job_id):
+                await _safe_edit(status_msg, "🚫 عملیات دانلود لغو شد.")
+                return
 
-        # حالت ۱: ارسال فوری از کش اختصاصی @AIOctabot در Redis
+            mp3 = data["mp3"]
+            mp3_title = str(mp3.get("title") or "YouTube Audio")
+            mp3_author = str(mp3.get("author") or _brand_tag())
+            mp3_dur = int(mp3.get("duration") or 0)
+            mp3_size = int(mp3.get("size_bytes") or 0)
+            mp3_url = str(mp3.get("temp_url") or "")
+            mp3_fn = str(mp3.get("filename") or "octa_audio.mp3")
+
+            caption_mp3 = (
+                f"🎧 <b>{html.escape(mp3_title[:120])}</b>\n"
+                f"{_brand_footer(quality='mp3', credits_info=credits_info)}"
+            )
+
+            await _safe_edit(
+                status_msg,
+                "☁️ در حال آپلود فایل صوتی MP3 به تلگرام...\n▰▰▰▰▰▰▰▰▰▱ 95%",
+                reply_markup=_build_cancel_keyboard(job_id),
+            )
+
+            ok_m, fid_m, err_m = False, "", ""
+            if mp3_url and mp3_size <= (19 * 1024 * 1024):
+                ok_m, fid_m, err_m = await _send_single_from_ref(
+                    context=context,
+                    chat_id=chat_id,
+                    media_type="audio",
+                    media_ref=mp3_url,
+                    caption=caption_mp3,
+                    reply_markup=None,
+                    reply_to_id=reply_to_id,
+                    duration=mp3_dur,
+                    title=mp3_title,
+                    performer=mp3_author,
+                    parse_mode=ParseMode.HTML,
+                )
+
+            if not ok_m and mp3_url and not _is_job_cancelled(job_id):
+                ok_m, fid_m, err_m = await _send_single_via_bytes_fallback(
+                    context=context,
+                    chat_id=chat_id,
+                    media_type="audio",
+                    download_url=mp3_url,
+                    caption=caption_mp3,
+                    reply_markup=None,
+                    reply_to_id=reply_to_id,
+                    duration=mp3_dur,
+                    title=mp3_title,
+                    performer=mp3_author,
+                    filename=mp3_fn,
+                    parse_mode=ParseMode.HTML,
+                    job_id=job_id,
+                )
+
+            if ok_m:
+                await _safe_delete(status_msg)
+                if fid_m:
+                    await _save_main_social_cache(
+                        cache_hash,
+                        {
+                            "is_slideshow": False,
+                            "media_type": "audio",
+                            "file_id": fid_m,
+                            "title": mp3_title,
+                            "author": mp3_author,
+                            "duration": mp3_dur,
+                        },
+                    )
+                return
+
+            if err_m != "CANCELLED":
+                await _refund_credits_on_worker(credits_info)
+                await _safe_edit(
+                    status_msg, f"❌ ارسال فایل صوتی ناموفق بود: {err_m or 'خطای موقت تلگرام'}"
+                )
+            else:
+                await _safe_edit(status_msg, "🚫 عملیات دانلود لغو شد.")
+            return
+
+        # حالت ۱: ارسال فوری از کش اختصاصی @AIOctabot در Redis (با کسر کردیت ثابت)
         if mode == "redis_cache" and isinstance(data.get("cached_media"), dict):
             await _stop_polling()
             if _is_job_cancelled(job_id):
+                await _refund_credits_on_worker(credits_info)
                 await _safe_edit(status_msg, "🚫 عملیات دانلود توسط شما لغو شد.")
                 return
 
             cached = data["cached_media"]
             meta = data.get("meta") or {}
-            cached_h = int(
-                cached.get("quality_height")
-                or meta.get("hd_target_height" if is_hd else "current_height")
-                or 0
-            )
-            caption_footer = _brand_footer(quality_height=cached_h, is_hd=is_hd)
-            kb = _build_inline_keyboard(
-                url_hash=url_hash,
-                has_caption=bool(meta.get("caption")),
-                music_button_mode=_resolve_music_button_mode(meta),
-                has_higher_quality=bool(meta.get("has_higher_quality")),
-                hd_target_height=int(meta.get("hd_target_height") or 0),
-                is_hd=is_hd,
-            )
+            cached_type = str(cached.get("media_type") or ("audio" if q == "mp3" else "video"))
+            cached_h = int(cached.get("quality_height") or meta.get("current_height") or 0)
 
-            if cached.get("is_slideshow") and cached.get("slides"):
-                items = [
-                    {"media_type": s.get("media_type", "photo"), "value": s.get("file_id", "")}
-                    for s in cached["slides"]
-                    if s.get("file_id")
-                ]
-                if items:
-                    ok, _, _ = await _deliver_slideshow_with_fallback(
-                        context, chat_id, items, caption_footer, kb, reply_to_id
+            if cached_type == "audio" and cached.get("file_id"):
+                c_title = str(cached.get("title") or meta.get("title") or "فایل صوتی")
+                cap_audio = (
+                    f"🎧 <b>{html.escape(c_title[:120])}</b>\n"
+                    f"{_brand_footer(quality='mp3', credits_info=credits_info)}"
+                )
+                ok_a, _, _ = await _send_single_from_ref(
+                    context=context,
+                    chat_id=chat_id,
+                    media_type="audio",
+                    media_ref=str(cached["file_id"]),
+                    caption=cap_audio,
+                    reply_markup=None,
+                    reply_to_id=reply_to_id,
+                    parse_mode=ParseMode.HTML,
+                )
+                if ok_a:
+                    await _safe_delete(status_msg)
+                    return
+            else:
+                caption_footer = _brand_footer(
+                    quality=q, quality_height=cached_h, credits_info=credits_info
+                )
+                kb = _build_inline_keyboard(
+                    url_hash=url_hash,
+                    has_caption=bool(meta.get("caption")),
+                    music_button_mode=_resolve_music_button_mode(meta),
+                    current_quality=q,
+                    duration_sec=int(meta.get("max_video_duration") or 0),
+                    can_720=bool(meta.get("can_720")),
+                    can_1080=bool(meta.get("can_1080")),
+                    can_mp3=bool(meta.get("can_mp3")),
+                    cached_flags=cached_flags,
+                    settings=settings_dict,
+                )
+
+                if cached.get("is_slideshow") and cached.get("slides"):
+                    items = [
+                        {"media_type": s.get("media_type", "photo"), "value": s.get("file_id", "")}
+                        for s in cached["slides"]
+                        if s.get("file_id")
+                    ]
+                    if items:
+                        ok, _, _ = await _deliver_slideshow_with_fallback(
+                            context, chat_id, items, caption_footer, kb, reply_to_id
+                        )
+                        if ok:
+                            await _safe_delete(status_msg)
+                            return
+                elif cached.get("file_id"):
+                    ok, _, _ = await _send_single_from_ref(
+                        context=context,
+                        chat_id=chat_id,
+                        media_type=cached_type,
+                        media_ref=str(cached["file_id"]),
+                        caption=caption_footer,
+                        reply_markup=kb,
+                        reply_to_id=reply_to_id,
                     )
                     if ok:
                         await _safe_delete(status_msg)
                         return
-            elif cached.get("file_id"):
-                ok, _, _ = await _send_single_from_ref(
-                    context=context,
-                    chat_id=chat_id,
-                    media_type=str(cached.get("media_type") or "video"),
-                    media_ref=str(cached["file_id"]),
-                    caption=caption_footer,
-                    reply_markup=kb,
-                    reply_to_id=reply_to_id,
-                )
-                if ok:
-                    await _safe_delete(status_msg)
-                    return
 
-            # در صورت منقضی شدن file_id کش‌شده، استخراج تازه انجام می‌دهیم
+            # در صورت منقضی شدن file_id کش‌شده، ابتدا کردیت اول را برمی‌گردانیم تا دوباره کسر نشود
+            await _refund_credits_on_worker(credits_info)
             data = await _call_worker(
                 "POST",
                 "/api/download",
@@ -1016,10 +1419,13 @@ async def _execute_social_download(
                     "brand_tag": _brand_tag(),
                     "force_download_indices": [0],
                     "use_bridge": True,
-                    "quality": quality,
+                    "quality": q,
                     "job_id": job_id,
+                    "user_id": int(user_id or 0),
+                    "is_admin": is_adm,
+                    "chat_type": chat_type or "private",
                 },
-                timeout=165.0,
+                timeout=worker_timeout,
             )
             if _is_job_cancelled(job_id) or data.get("cancelled"):
                 await _safe_edit(status_msg, "🚫 عملیات دانلود توسط شما لغو شد.")
@@ -1027,26 +1433,35 @@ async def _execute_social_download(
             if not data.get("ok"):
                 await _safe_edit(status_msg, f"❌ {data.get('error') or 'خطا در دریافت مجدد محتوا.'}")
                 return
-            mode = data.get("mode") or "extracted"
+            mode = str(data.get("mode") or "extracted")
+            credits_info = data.get("credits_info") or {}
+            cached_flags = data.get("cached_flags") or cached_flags
 
-        # حالت ۲: ارسال فوری فایل سنگین از کانال خصوصی پل (bridge_cache)
+        # حالت ۲: ارسال فوری فایل سنگین از کانال خصوصی پل (bridge_cache — ۰ بایت مصرف Railway)
         if mode == "bridge_cache" and isinstance(data.get("bridge"), dict):
             await _stop_polling()
             if _is_job_cancelled(job_id):
+                await _refund_credits_on_worker(credits_info)
                 await _safe_edit(status_msg, "🚫 عملیات دانلود توسط شما لغو شد.")
                 return
 
             meta = data.get("meta") or {}
             br_items = data["bridge"].get("items") or []
             br_h = int((br_items[0] or {}).get("quality_height") or 0) if br_items else 0
-            caption_footer = _brand_footer(quality_height=br_h, is_hd=is_hd)
+            caption_footer = _brand_footer(
+                quality=q, quality_height=br_h, credits_info=credits_info
+            )
             kb = _build_inline_keyboard(
                 url_hash=url_hash,
                 has_caption=bool(meta.get("caption")),
                 music_button_mode=_resolve_music_button_mode(meta),
-                has_higher_quality=bool(meta.get("has_higher_quality")),
-                hd_target_height=int(meta.get("hd_target_height") or 0),
-                is_hd=is_hd,
+                current_quality=q,
+                duration_sec=int(meta.get("max_video_duration") or 0),
+                can_720=bool(meta.get("can_720")),
+                can_1080=bool(meta.get("can_1080")),
+                can_mp3=bool(meta.get("can_mp3")),
+                cached_flags=cached_flags,
+                settings=settings_dict,
             )
             ok_br, err_br = await _deliver_from_bridge(
                 context=context,
@@ -1059,6 +1474,7 @@ async def _execute_social_download(
             if ok_br:
                 await _safe_delete(status_msg)
                 return
+            await _refund_credits_on_worker(credits_info)
             await _safe_edit(status_msg, f"❌ {err_br}")
             return
 
@@ -1070,30 +1486,38 @@ async def _execute_social_download(
 
         slides: List[Dict[str, Any]] = data.get("slides") or []
         if not slides:
+            await _refund_credits_on_worker(credits_info)
             await _safe_edit(status_msg, "❌ رسانه‌ای در این لینک پیدا نشد.")
             return
 
         cur_h = int(data.get("current_height") or 0)
-        q_tag = f" ({cur_h}p)" if cur_h > 0 else (" (کیفیت بالا)" if is_hd else "")
+        q_tag = f" ({cur_h}p)" if cur_h > 0 else (f" ({q}p)" if q in ("720", "1080") else "")
         await _safe_edit(
             status_msg,
             f"☁️ در حال آپلود به تلگرام{q_tag}...\n▰▰▰▰▰▰▰▰▰▱ 94%",
             reply_markup=_build_cancel_keyboard(job_id),
         )
 
-        caption_footer = _brand_footer(quality_height=cur_h, is_hd=is_hd)
+        caption_footer = _brand_footer(
+            quality=q, quality_height=cur_h, credits_info=credits_info
+        )
         kb = _build_inline_keyboard(
             url_hash=url_hash,
             has_caption=bool(data.get("caption")),
             music_button_mode=_resolve_music_button_mode(data),
-            has_higher_quality=bool(data.get("has_higher_quality")),
-            hd_target_height=int(data.get("hd_target_height") or 0),
-            is_hd=is_hd,
+            current_quality=q,
+            duration_sec=int(data.get("max_video_duration") or 0),
+            can_720=bool(data.get("can_720")),
+            can_1080=bool(data.get("can_1080")),
+            can_mp3=bool(data.get("can_mp3")),
+            cached_flags=cached_flags,
+            settings=settings_dict,
         )
 
         valid_slides = [s for s in slides if s.get("delivery") != "too_large"]
         if not valid_slides:
-            await _safe_edit(status_msg, "❌ حجم فایل‌های این پست بیش از سقف مجاز تلگرام (۵۰ مگابایت) است.")
+            await _refund_credits_on_worker(credits_info)
+            await _safe_edit(status_msg, "❌ حجم فایل‌های این پست بیش از سقف مجاز است.")
             return
 
         # ۳-الف: پست تک‌رسانه‌ای
@@ -1117,14 +1541,16 @@ async def _execute_social_download(
                 if ok_br:
                     await _safe_delete(status_msg)
                     return
+                await _refund_credits_on_worker(credits_info)
                 await _safe_edit(status_msg, f"❌ {err_br}")
                 return
 
             ok, fid, err = False, "", ""
-            media_ref = str((s0.get("temp_url") if delivery == "temp_url" else s0.get("direct_url")) or "")
+            media_ref = str(
+                (s0.get("temp_url") if delivery == "temp_url" else s0.get("direct_url")) or ""
+            )
             url_size_cap = (4 * 1024 * 1024) if s0_type == "photo" else (19 * 1024 * 1024)
 
-            # اگر فایل temp_url زیر سقف ۱۹ مگابایت است، ابتدا ارسال سریع با URL تست می‌شود
             if media_ref and not (delivery == "temp_url" and s0_size > url_size_cap):
                 ok, fid, err = await _send_single_from_ref(
                     context=context,
@@ -1139,7 +1565,6 @@ async def _execute_social_download(
                     duration=s0_dur,
                 )
 
-            # اگر ارسال با temp_url شکست خورد (یا حجم >19MB بود)، مستقیم بایت‌ها را آپلود می‌کنیم
             if not ok and delivery == "temp_url" and s0.get("temp_url") and not _is_job_cancelled(job_id):
                 log.info("temp_url send failed or >19MB (%s); falling back to direct bytes upload", err)
                 ok, fid, err = await _send_single_via_bytes_fallback(
@@ -1156,9 +1581,8 @@ async def _execute_social_download(
                     job_id=job_id,
                 )
 
-            # اگر direct_url توسط تلگرام رد شد، از Worker لینک موقت یا کانال پل می‌گیریم + Fallback بایت‌ها
             if not ok and delivery == "direct_url" and not _is_job_cancelled(job_id):
-                log.info("Single direct_url rejected by Telegram (%s); requesting /api/prepare_temp...", err)
+                log.info("Single direct_url rejected (%s); requesting /api/prepare_temp...", err)
                 prep = await _call_worker(
                     "POST",
                     "/api/prepare_temp",
@@ -1166,7 +1590,7 @@ async def _execute_social_download(
                         "url": canonical_url,
                         "slide_indices": [int(s0.get("index") or 0)],
                         "use_bridge": True,
-                        "quality": quality,
+                        "quality": q,
                         "job_id": job_id,
                     },
                     timeout=140.0,
@@ -1237,6 +1661,7 @@ async def _execute_social_download(
                     )
                 return
 
+            await _refund_credits_on_worker(credits_info)
             await _safe_edit(status_msg, f"❌ ارسال فایل ناموفق بود: {err or 'خطای موقت تلگرام'}")
             return
 
@@ -1255,6 +1680,7 @@ async def _execute_social_download(
             if ok_br:
                 await _safe_delete(status_msg)
                 return
+            await _refund_credits_on_worker(credits_info)
             await _safe_edit(status_msg, f"❌ {err_br}")
             return
 
@@ -1276,7 +1702,7 @@ async def _execute_social_download(
                     "url": canonical_url,
                     "slide_indices": indices,
                     "use_bridge": True,
-                    "quality": quality,
+                    "quality": q,
                     "job_id": job_id,
                 },
                 timeout=140.0,
@@ -1298,6 +1724,7 @@ async def _execute_social_download(
                 await _save_main_social_cache(cache_hash, {"is_slideshow": True, "slides": fids_sl})
             return
 
+        await _refund_credits_on_worker(credits_info)
         await _safe_edit(
             status_msg, f"❌ خطا در ارسال پست اسلایدی: {err_sl or 'مشکل موقت در ارتباط با تلگرام'}"
         )
@@ -1319,6 +1746,8 @@ async def handle_social_link_message(
         return False
 
     chat_id = update.effective_chat.id
+    chat_type = str(update.effective_chat.type or "private")
+    user_id = int(update.effective_user.id) if update.effective_user else 0
     reply_to_id = update.effective_message.message_id
 
     if want_music_directly:
@@ -1337,6 +1766,8 @@ async def handle_social_link_message(
         reply_to_id=reply_to_id,
         raw_url=raw_url,
         quality="standard",
+        user_id=user_id,
+        chat_type=chat_type,
     )
     return True
 
@@ -1494,7 +1925,7 @@ async def _run_music_recognition_flow(
 
 
 # =========================================================
-# ۸. هندلر دکمه‌های شیشه‌ای (soc_cap / soc_rec / soc_hd / soc_cancel) و /worker
+# ۸. هندلر دکمه‌های شیشه‌ای، /credits و /worker
 # =========================================================
 
 async def handle_social_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1503,11 +1934,10 @@ async def handle_social_callback(update: Update, context: ContextTypes.DEFAULT_T
         return
 
     data = query.data
-    chat_id = (
-        query.message.chat_id
-        if query.message
-        else (update.effective_chat.id if update.effective_chat else 0)
-    )
+    chat_obj = query.message.chat if query.message else update.effective_chat
+    chat_id = chat_obj.id if chat_obj else 0
+    chat_type = str(chat_obj.type or "private") if chat_obj else "private"
+    user_id = int(query.from_user.id) if query.from_user else 0
     reply_to_id = query.message.message_id if query.message else None
     if not chat_id:
         await query.answer()
@@ -1518,8 +1948,6 @@ async def handle_social_callback(update: Update, context: ContextTypes.DEFAULT_T
         job_id = data.split(":", 1)[1].strip()
         _mark_job_cancelled(job_id)
         await query.answer("در حال لغو عملیات...")
-        if query.message:
-            await _safe_edit(query.message, "🚫 عملیات دانلود توسط شما لغو شد.")
         await _call_worker("POST", f"/api/job/{job_id}/cancel", timeout=10.0)
         return
 
@@ -1548,9 +1976,10 @@ async def handle_social_callback(update: Update, context: ContextTypes.DEFAULT_T
             )
         return
 
-    # ۳) دریافت با کیفیت بالاتر (1080p ← 720p)
-    if data.startswith("soc_hd:"):
-        url_hash = data.split(":", 1)[1].strip()
+    # ۳) دکمه‌های کیفیت تفکیک‌شده (soc_720 / soc_1080 / soc_hd) و فایل صوتی (soc_mp3)
+    if data.startswith(("soc_720:", "soc_1080:", "soc_hd:", "soc_mp3:")):
+        prefix, url_hash = data.split(":", 1)
+        url_hash = url_hash.strip()
         target_url = await _resolve_url_by_hash(url_hash)
         if not target_url:
             await query.answer(
@@ -1559,13 +1988,27 @@ async def handle_social_callback(update: Update, context: ContextTypes.DEFAULT_T
             )
             return
 
-        await query.answer("در حال آماده‌سازی نسخه باکیفیت...")
+        q_map = {
+            "soc_720": "720",
+            "soc_1080": "1080",
+            "soc_hd": "hd",
+            "soc_mp3": "mp3",
+        }
+        toast_map = {
+            "soc_720": "در حال آماده‌سازی کیفیت 720p...",
+            "soc_1080": "در حال آماده‌سازی کیفیت 1080p...",
+            "soc_hd": "در حال آماده‌سازی نسخه باکیفیت...",
+            "soc_mp3": "در حال آماده‌سازی فایل صوتی MP3...",
+        }
+        await query.answer(toast_map.get(prefix, "در حال پردازش..."))
         await _execute_social_download(
             context=context,
             chat_id=chat_id,
             reply_to_id=reply_to_id,
             raw_url=target_url,
-            quality="hd",
+            quality=q_map[prefix],
+            user_id=user_id,
+            chat_type=chat_type,
         )
         return
 
@@ -1593,6 +2036,31 @@ async def handle_social_callback(update: Update, context: ContextTypes.DEFAULT_T
     await query.answer()
 
 
+async def handle_credits_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """نمایش موجودی کردیت روزانه، نرخ‌های فعال و ساعت ریست (/credits و /quota)."""
+    if not update.effective_message or not update.effective_user:
+        return
+    if not is_worker_configured():
+        await update.effective_message.reply_text("❌ سرویس دانلودر هنوز پیکربندی نشده است.")
+        return
+
+    uid = int(update.effective_user.id)
+    is_adm = _is_admin_user(uid)
+    res = await _call_worker(
+        "GET", f"/api/credits/{uid}?is_admin={'true' if is_adm else 'false'}", timeout=20.0
+    )
+    if res.get("ok") and res.get("text_html"):
+        await update.effective_message.reply_text(
+            str(res["text_html"]), parse_mode=ParseMode.HTML
+        )
+    else:
+        await update.effective_message.reply_text(
+            f"❌ دریافت اطلاعات کردیت ناموفق بود: {res.get('error') or 'خطای موقت'}"
+        )
+
+
 async def handle_worker_status_command(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
@@ -1613,12 +2081,19 @@ async def handle_worker_status_command(
 
     uptime_min = int((res.get("uptime_sec") or 0) // 60)
     redis_info = res.get("redis") or {}
+    cfg_info = res.get("config") or {}
+    c_set = res.get("credits_settings") or {}
+    used_mb = int(res.get("global_daily_mb_used") or 0)
+    cap_mb = int(c_set.get("global_daily_mb") or 2500)
+
     txt = (
         f"✅ <b>اتصال {_brand_tag()} به سرور دانلودر برقرار است</b>\n\n"
         f"🌐 Worker: <code>{html.escape(_worker_url())}</code>\n"
         f"⏱ آپتایم سرور دانلودر: <code>{uptime_min}</code> دقیقه\n"
         f"🗄 اکانت‌های سالم Redis: <code>{redis_info.get('healthy_accounts', 0)}/{redis_info.get('total_accounts', 0)}</code>\n"
-        f"🌉 کانال پل: {'✅ فعال' if (res.get('config') or {}).get('bridge_channel_enabled') else '⚪ غیرفعال'}"
+        f"🌉 کانال پل: {'✅ فعال' if cfg_info.get('bridge_channel_enabled') else '⚪ غیرفعال'}\n"
+        f"🚀 سرویس MTProto (>50MB): {'✅ آماده' if cfg_info.get('mtproto_ready') else '⚪ غیرفعال/تنظیم‌نشده'}\n"
+        f"📊 مصرف امروز سرور سنگین: <code>{used_mb}/{cap_mb} MB</code>"
     )
     await _safe_edit(wait_msg, txt, parse_mode=ParseMode.HTML)
 
