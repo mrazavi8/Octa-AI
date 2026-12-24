@@ -41,8 +41,8 @@ MAX_MUSIC_BYTES = 20 * 1024 * 1024   # سقف ۲۰ مگابایت برای حف�
 MIN_MUSIC_BYTES = 350 * 1024         # رد کردن صفحات خطا یا فایل‌های خراب زیر ۳۵۰ کیلوبایت
 MIN_DURATION_SEC = 50                # رد کردن دموها و پیش‌نمایش‌های ۳۰ ثانیه‌ای
 MAX_DURATION_SEC = 750               # رد کردن پادکست‌ها و میکس‌های بالای ۱۲.۵ دقیقه
-MUSIC_CACHE_TTL_SEC = 60 * 86400     # انقضای ۶۰ روزه همگام با Octa-Downloader
-MAX_MUSIC_MEM_CACHE = 250
+MUSIC_CACHE_TTL_SEC = 60 * 86400     # انقضای ۶۰ روزه برای کش file_id
+MAX_MUSIC_MEM_CACHE = 300
 SERPER_COOLDOWN_SEC = 3600.0
 
 _http: httpx.AsyncClient | None = None
@@ -52,18 +52,18 @@ _redis_loop_id: int | None = None
 _serper_rr: int = 0
 _serper_cooldowns: dict[str, float] = {}
 _music_fid_mem_cache: OrderedDict[str, dict] = OrderedDict()
+_archive_mem_cache: OrderedDict[str, dict] = OrderedDict()
 _last_music_search_error: str = ""
 
 _BROWSER_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/131.0.0.0 Safari/537.36"
+        "Chrome/132.0.0.0 Safari/537.36"
     ),
     "Accept-Language": "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 
-# پیش‌فیلتر سریع برای جلوگیری از سربار LLM روی چت‌های عادی
 _MUSIC_TRIGGER_RE = re.compile(
     r"(?:آهنگ|اهنگ|موزیک|موسیقی|ترک|ترانه|ریمیکس|سینگل|فایل\s*صوتی|mp3|song|track|music)",
     re.IGNORECASE,
@@ -93,7 +93,6 @@ _NON_MUSIC_MEDIA_RE = re.compile(
     re.IGNORECASE,
 )
 
-# سایت‌های معتبر ایرانی که لینک مستقیم MP3 تمیز می‌دهند (اولویت بالاتر)
 _PREFERRED_FA_DOMAINS = (
     "music-fa.com",
     "musics-fa.com",
@@ -174,6 +173,20 @@ def _get_redis_http() -> httpx.AsyncClient:
     return _redis_http
 
 
+async def close_music_search_http() -> None:
+    global _http, _http_loop_id, _redis_http, _redis_loop_id
+    for cli in (_http, _redis_http):
+        if cli and not cli.is_closed:
+            try:
+                await cli.aclose()
+            except Exception:
+                pass
+    _http = None
+    _http_loop_id = None
+    _redis_http = None
+    _redis_loop_id = None
+
+
 async def _redis_cmd(*args):
     if not UPSTASH_REDIS_REST_URL or not UPSTASH_REDIS_REST_TOKEN:
         return None
@@ -194,8 +207,8 @@ def get_music_search_status() -> str:
     now = time.monotonic()
     ready = sum(1 for k in SERPER_API_KEYS if _serper_cooldowns.get(k, 0.0) <= now)
     serper_info = f"Serper ({ready}/{len(SERPER_API_KEYS)} کلید آماده)" if SERPER_API_KEYS else "بدون Serper"
-    ytdlp_info = "yt-dlp ✅" if yt_dlp else "yt-dlp ❌ (در requirements.txt نصب نشده)"
-    return f"✅ فعال [{serper_info} | {ytdlp_info} | کش یکپارچه Redis]"
+    ytdlp_info = "yt-dlp ✅" if yt_dlp else "yt-dlp ❌"
+    return f"✅ فعال [{serper_info} | {ytdlp_info} | آرشیو دائمی دوکلیدی]"
 
 
 def get_last_music_search_error() -> str:
@@ -203,7 +216,7 @@ def get_last_music_search_error() -> str:
 
 
 # ==============================================================================
-# ۱. نرمال‌سازی، تضمین انگلیسی بودن عنوان و کلید کش یکپارچه با Octa-Downloader
+# ۱. نرمال‌سازی، تضمین انگلیسی بودن عنوان و کلیدهای آرشیو دائمی دوکلیدی
 # ==============================================================================
 def _is_clean_english(text: str) -> bool:
     s = (text or "").strip()
@@ -273,11 +286,147 @@ def _make_legacy_cache_key(artist_en: str, title_en: str) -> str:
     return f"octa:music_fid:{norm[:40]}:{digest}"
 
 
-def _put_mem_cache(ckey: str, data: dict) -> None:
-    _music_fid_mem_cache[ckey] = dict(data)
-    _music_fid_mem_cache.move_to_end(ckey)
-    while len(_music_fid_mem_cache) > MAX_MUSIC_MEM_CACHE:
-        _music_fid_mem_cache.popitem(last=False)
+def _put_lru(cache: OrderedDict, key: str, data: dict) -> None:
+    cache[key] = dict(data)
+    cache.move_to_end(key)
+    while len(cache) > MAX_MUSIC_MEM_CACHE:
+        cache.popitem(last=False)
+
+
+async def lookup_permanent_music_archive(
+    artist_en: str = "",
+    title_en: str = "",
+    artist_fa: str = "",
+    title_fa: str = "",
+    shazam_key: str = "",
+) -> dict | None:
+    """
+    جستجوی آنی در آرشیو دائمی دوکلیدی موزیک (مشترک بین @AIOctabot و @octadownloaderbot):
+    ۱) ابتدا کش RAM
+    ۲) استعلام از Worker API (/api/music_archive/lookup — سازگار با استخر چنداکانتی Redis)
+    ۳) Fallback مستقیم روی Upstash Redis برای هر سه کلید (shazam_key + هش انگلیسی + هش فارسی)
+    """
+    clean_shz = str(shazam_key or "").strip()
+    th_en = _compute_unified_track_hash(artist_en, title_en) if (artist_en or title_en) else ""
+    th_fa = _compute_unified_track_hash(artist_fa, title_fa) if (artist_fa or title_fa) else ""
+
+    lookup_keys: list[str] = []
+    if clean_shz:
+        lookup_keys.append(f"octa:m_arch:shz:{clean_shz}")
+    if th_en:
+        lookup_keys.append(f"octa:m_arch:txt:{th_en}")
+    if th_fa and th_fa != th_en:
+        lookup_keys.append(f"octa:m_arch:txt:{th_fa}")
+
+    for k in lookup_keys:
+        if k in _archive_mem_cache:
+            _archive_mem_cache.move_to_end(k)
+            return dict(_archive_mem_cache[k])
+
+    # ۱) استعلام سریع از Worker API (روی تمام نودهای استخر Redis)
+    if WORKER_URL and WORKER_SECRET:
+        try:
+            params: dict[str, str] = {}
+            if clean_shz:
+                params["shazam_key"] = clean_shz
+            if th_en:
+                params["track_hash"] = th_en
+            resp = await _get_redis_http().get(
+                f"{WORKER_URL}/api/music_archive/lookup",
+                headers={"X-Worker-Secret": WORKER_SECRET},
+                params=params,
+                timeout=4.5,
+            )
+            if resp.status_code == 200:
+                payload = resp.json()
+                entry = (payload or {}).get("entry")
+                if isinstance(entry, dict) and entry.get("channel_id") and entry.get("message_id"):
+                    for k in lookup_keys:
+                        _put_lru(_archive_mem_cache, k, entry)
+                    return dict(entry)
+
+            if th_fa and th_fa != th_en:
+                resp2 = await _get_redis_http().get(
+                    f"{WORKER_URL}/api/music_archive/lookup",
+                    headers={"X-Worker-Secret": WORKER_SECRET},
+                    params={"track_hash": th_fa},
+                    timeout=4.5,
+                )
+                if resp2.status_code == 200:
+                    entry2 = (resp2.json() or {}).get("entry")
+                    if isinstance(entry2, dict) and entry2.get("channel_id") and entry2.get("message_id"):
+                        for k in lookup_keys:
+                            _put_lru(_archive_mem_cache, k, entry2)
+                        return dict(entry2)
+        except Exception as exc:
+            logger.debug("Worker archive lookup skipped: %s", exc)
+
+    # ۲) Fallback مستقیم روی Upstash Redis
+    for k in lookup_keys:
+        raw = await _redis_cmd("GET", k)
+        if isinstance(raw, str) and raw.strip():
+            try:
+                entry = json.loads(raw)
+                if isinstance(entry, dict) and entry.get("channel_id") and entry.get("message_id"):
+                    for lk in lookup_keys:
+                        _put_lru(_archive_mem_cache, lk, entry)
+                    return dict(entry)
+            except Exception:
+                pass
+
+    return None
+
+
+async def save_permanent_archive_entry(
+    channel_id: int,
+    message_id: int,
+    artist_en: str = "",
+    title_en: str = "",
+    artist_fa: str = "",
+    title_fa: str = "",
+    shazam_key: str = "",
+    duration: int = 0,
+    cover_url: str = "",
+    source: str = "organic_main",
+) -> None:
+    """ثبت دائمی (بدون انقضا) آهنگ در آرشیو مشترک با کلیدهای انگلیسی، فارسی و Shazam."""
+    if not channel_id or not message_id:
+        return
+
+    clean_shz = str(shazam_key or "").strip()
+    th_en = _compute_unified_track_hash(artist_en, title_en) if (artist_en or title_en) else ""
+    th_fa = _compute_unified_track_hash(artist_fa, title_fa) if (artist_fa or title_fa) else ""
+
+    payload = {
+        "channel_id": int(channel_id),
+        "message_id": int(message_id),
+        "shazam_key": clean_shz,
+        "track_hash": th_en or th_fa,
+        "artist": (artist_fa or artist_en or "").strip(),
+        "title": (title_fa or title_en or "").strip(),
+        "duration": int(duration or 0),
+        "cover_url": (cover_url or "").strip(),
+        "source": source,
+        "ts": int(time.time()),
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+    keys_to_write: list[str] = []
+    if th_en:
+        keys_to_write.append(f"octa:m_arch:txt:{th_en}")
+    if th_fa and th_fa != th_en:
+        keys_to_write.append(f"octa:m_arch:txt:{th_fa}")
+    if clean_shz:
+        keys_to_write.append(f"octa:m_arch:shz:{clean_shz}")
+
+    for k in keys_to_write:
+        _put_lru(_archive_mem_cache, k, payload)
+
+    if keys_to_write:
+        await asyncio.gather(
+            *(_redis_cmd("SET", k, encoded) for k in keys_to_write),
+            return_exceptions=True,
+        )
 
 
 async def get_cached_music_entry(artist_en: str, title_en: str) -> dict | None:
@@ -293,7 +442,7 @@ async def get_cached_music_entry(artist_en: str, title_en: str) -> dict | None:
             try:
                 data = json.loads(raw)
                 if isinstance(data, dict) and data.get("file_id"):
-                    _put_mem_cache(unified_key, data)
+                    _put_lru(_music_fid_mem_cache, unified_key, data)
                     return dict(data)
             except Exception:
                 pass
@@ -311,12 +460,10 @@ async def save_cached_music_entry(artist_en: str, title_en: str, entry: dict) ->
         "title": entry.get("title") or entry.get("title_en") or title_en,
         "ts": int(time.time()),
     }
-    _put_mem_cache(unified_key, payload)
+    _put_lru(_music_fid_mem_cache, unified_key, payload)
 
-    # ذخیره با TTL شصت‌روزه در Redis مستقیم
     await _redis_cmd("SET", unified_key, json.dumps(payload, ensure_ascii=False), "EX", MUSIC_CACHE_TTL_SEC)
 
-    # همگام‌سازی اختیاری با استخر چنداکانتی Worker (برای سازگاری با UPSTASH_EXTRA_REDIS)
     if WORKER_URL and WORKER_SECRET:
         try:
             await _get_redis_http().post(
@@ -336,10 +483,6 @@ async def save_cached_music_entry(artist_en: str, title_en: str, entry: dict) ->
 # ۲. تشخیص هوشمند درخواست دانلود آهنگ واقعی + سپر قطعی ضد سقوط به AI Music
 # ==============================================================================
 def is_explicit_music_download_intent(text: str) -> bool:
-    """
-    تشخیص قطعی پیام‌هایی مثل «دانلود آهنگ وابستگی» یا «دانلود موزیک ...»
-    که هرگز نباید به مسیر ساخت موزیک هوش مصنوعی بروند.
-    """
     norm = (text or "").replace("ي", "ی").replace("ك", "ک").strip()
     if not norm or len(norm) > 160:
         return False
@@ -349,7 +492,6 @@ def is_explicit_music_download_intent(text: str) -> bool:
 
 
 def build_fallback_music_request(user_text: str) -> dict | None:
-    """پارسر قطعی برای مواقعی که LLM خطا دهد یا درخواست واضح دانلود آهنگ را رد کند"""
     norm = (user_text or "").replace("ي", "ی").replace("ك", "ک").strip()
     cleaned = re.sub(
         r"(?:دانلود|بفرست(?:ی|ید)?|پخش\s*کن|برام|برای\s*من|لطف[ااً]?|آهنگ|اهنگ|موزیک|موسیقی|ترانه|ترک|جدید|کامل|با\s*کیفیت|mp3|download|send|song|music|track)",
@@ -459,10 +601,6 @@ async def _call_fast_json_llm(system_msg: str, user_msg: str) -> dict | None:
 async def detect_music_search_request(
     user_text: str, recent_history: list[dict] | None = None
 ) -> dict | None:
-    """
-    تشخیص اینکه آیا کاربر درخواست ارسال/دانلود یک آهنگ واقعی را دارد یا خیر.
-    اگر درخواست چت عادی یا ساخت موزیک هوش مصنوعی باشد، None برمی‌گرداند.
-    """
     if not _might_be_music_search(user_text):
         return None
 
@@ -490,12 +628,11 @@ async def detect_music_search_request(
         '  "query_fa": "best Persian search query like دانلود آهنگ عبور محسن یگانه if Persian else empty"\n'
         "}\n\n"
         "Rules:\n"
-        "- ALWAYS set is_music_search=true if user says 'دانلود آهنگ ...', 'دانلود موزیک ...', or 'آهنگ ... رو بفرست', EVEN IF no artist is mentioned and EVEN IF the song title is a single common word like 'وابستگی', 'سکوت', 'بارون', 'دلتنگی'.\n"
-        "- Set is_music_search=false ONLY if user explicitly wants AI to GENERATE/CREATE/COMPOSE a new song (e.g. یه آهنگ شاد برام بساز / با هوش مصنوعی آهنگ بساز), OR asks for lyrics/translation/info.\n"
-        "- Set is_ambiguous=true when EITHER the song title is missing (e.g. 'یه آهنگ از محسن یگانه بفرست') OR the artist name is NOT mentioned by the user (e.g. 'دانلود آهنگ وابستگی') so the bot can suggest matching real songs from different artists.\n"
+        "- ALWAYS set is_music_search=true if user says 'دانلود آهنگ ...', 'دانلود موزیک ...', or 'آهنگ ... رو بفرست', EVEN IF no artist is mentioned.\n"
+        "- Set is_music_search=false ONLY if user explicitly wants AI to GENERATE/CREATE/COMPOSE a new song, OR asks for lyrics/translation/info.\n"
+        "- Set is_ambiguous=true when EITHER the song title is missing OR the artist name is NOT mentioned by the user.\n"
         "- Do NOT invent or guess an artist name if the user did not mention one; leave artist_en and artist_fa empty.\n"
-        "- For Persian songs, ALWAYS provide accurate natural Finglish/English spelling for song_title_en and artist_en (e.g. وابستگی -> Vabastegi, عبور -> Oboor, محسن یگانه -> Mohsen Yeganeh).\n"
-        "- The user may omit the word 'music/song' and only write 'دانلود [title] از [artist]' (e.g. 'دانلود mockingbirds از eminem'); set is_music_search=true whenever it clearly refers to a real song, and false for apps, movies, books, or general files."
+        "- For Persian songs, ALWAYS provide accurate natural Finglish/English spelling for song_title_en and artist_en."
     )
 
     user_payload = f"پیام کاربر: {user_text}"
@@ -505,7 +642,6 @@ async def detect_music_search_request(
     parsed = await _call_fast_json_llm(sys_prompt, user_payload)
     if not parsed or not parsed.get("is_music_search"):
         if is_explicit_music_download_intent(user_text):
-            logger.info("Music search fallback parser triggered for: %s", user_text[:80])
             return build_fallback_music_request(user_text)
         return None
 
@@ -549,7 +685,7 @@ async def search_itunes_tracks(term: str, limit: int = 5) -> list[dict]:
         return []
     try:
         url = f"https://itunes.apple.com/search?term={quote_plus(term)}&media=music&entity=song&limit={limit}"
-        resp = await _get_http().get(url, timeout=8.0)
+        resp = await _get_http().get(url, timeout=6.0)
         if resp.status_code != 200:
             return []
         results = resp.json().get("results") or []
@@ -577,7 +713,7 @@ async def search_deezer_tracks(term: str, limit: int = 5) -> list[dict]:
         return []
     try:
         url = f"https://api.deezer.com/search?q={quote_plus(term)}&limit={limit}"
-        resp = await _get_http().get(url, timeout=8.0)
+        resp = await _get_http().get(url, timeout=6.0)
         if resp.status_code != 200:
             return []
         results = resp.json().get("data") or []
@@ -602,7 +738,6 @@ async def search_deezer_tracks(term: str, limit: int = 5) -> list[dict]:
 
 
 def _parse_persian_serper_option(page_title: str, page_url: str, req: dict) -> dict | None:
-    """استخراج نام خواننده و آهنگ از عنوان نتایج فارسی Serper برای پیشنهاد گزینه‌های واقعی"""
     if any(b in page_url.lower() for b in _BLOCKED_SCRAPE_DOMAINS):
         return None
     raw_t = (page_title or "").replace("ي", "ی").replace("ك", "ک").strip()
@@ -668,7 +803,6 @@ def _parse_persian_serper_option(page_title: str, page_url: str, req: dict) -> d
 
 
 async def fetch_track_options(req: dict, limit: int = 5) -> list[dict]:
-    """پیشنهاد تا ۵ موزیک واقعی برای درخواست‌های بدون خواننده یا بدون نام آهنگ"""
     term_en = f"{req.get('artist_en', '')} {req.get('song_title_en', '')}".strip()
     term_fa = f"{req.get('artist_fa', '')} {req.get('song_title_fa', '')}".strip()
     is_persian = bool(req.get("is_persian"))
@@ -758,16 +892,20 @@ async def fetch_track_options(req: dict, limit: int = 5) -> list[dict]:
 
 
 async def enrich_track_metadata(req: dict) -> dict:
-    """استخراج عنوان رسمی انگلیسی + لینک کاور رسمی از iTunes/Deezer"""
     meta = dict(req)
     term_en = f"{req.get('artist_en', '')} {req.get('song_title_en', '')}".strip()
     term_fa = f"{req.get('artist_fa', '')} {req.get('song_title_fa', '')}".strip()
 
-    candidates = await search_itunes_tracks(term_en or term_fa, limit=5)
-    if not candidates and term_fa and term_fa != term_en:
-        candidates = await search_itunes_tracks(term_fa, limit=5)
-    if not candidates:
-        candidates = await search_deezer_tracks(term_en or term_fa, limit=5)
+    it_res, dz_res = await asyncio.gather(
+        search_itunes_tracks(term_en or term_fa, limit=4),
+        search_deezer_tracks(term_en or term_fa, limit=4),
+        return_exceptions=True,
+    )
+    candidates: list[dict] = []
+    if isinstance(it_res, list):
+        candidates.extend(it_res)
+    if isinstance(dz_res, list):
+        candidates.extend(dz_res)
 
     best = None
     target_song_toks = set(re.findall(r"[a-z0-9]+", (req.get("song_title_en") or "").lower()))
@@ -808,7 +946,7 @@ async def enrich_track_metadata(req: dict) -> dict:
 
 
 # ==============================================================================
-# ۴. لایه اول دانلود: جستجو با Serper (با چرخش و Cooldown) و استخراج مستقیم MP3
+# ۴. لایه اول دانلود: جستجو با Serper + اسکرپ موازی سایت‌های فارسی
 # ==============================================================================
 def _ordered_serper_keys() -> list[str]:
     global _serper_rr
@@ -841,13 +979,12 @@ async def _serper_web_search(query: str, is_persian: bool = True) -> list[dict]:
                 "https://google.serper.dev/search",
                 headers={"X-API-KEY": key, "Content-Type": "application/json"},
                 json=payload,
-                timeout=10.0,
+                timeout=8.0,
             )
             if resp.status_code == 200:
                 return resp.json().get("organic") or []
             if resp.status_code in (400, 401, 402, 403, 429):
                 _serper_cooldowns[key] = time.monotonic() + SERPER_COOLDOWN_SEC
-                logger.warning("Serper key HTTP %d; rotating to next key", resp.status_code)
                 continue
         except Exception as exc:
             logger.warning("Serper music search error: %s", exc)
@@ -885,8 +1022,33 @@ def _score_mp3_link(url: str, want_remix: bool = False) -> int:
     return score
 
 
+async def _scrape_mp3_links_from_page(page_url: str, want_remix: bool) -> list[tuple[int, str, str]]:
+    mp3_re = re.compile(r"https?://[^\s\"'<>\\]+?\.mp3(?:\?[^\s\"'<>\\]*)?", re.IGNORECASE)
+    try:
+        page_resp = await _get_http().get(page_url, timeout=6.5)
+        if page_resp.status_code != 200 or not page_resp.text:
+            return []
+        raw_links = mp3_re.findall(page_resp.text)
+        if not raw_links:
+            return []
+        seen = set()
+        scored: list[tuple[int, str, str]] = []
+        for lnk in raw_links:
+            clean_lnk = html_unescape(lnk).strip()
+            if clean_lnk in seen:
+                continue
+            seen.add(clean_lnk)
+            sc = _score_mp3_link(clean_lnk, want_remix)
+            if sc >= 0:
+                scored.append((sc, clean_lnk, page_url))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return scored[:3]
+    except Exception:
+        return []
+
+
 async def _download_persian_mp3_via_serper(meta: dict) -> tuple[bytes, str, str] | None:
-    """لایه ۱: یافتن و دانلود مستقیم فایل MP3 استودیویی از سایت‌های فارسی"""
+    """لایه ۱: اسکرپ موازی سایت‌های فارسی و دانلود مستقیم فایل MP3 استودیویی"""
     pages: list[str] = []
     pref_url = str(meta.get("preferred_page_url") or "").strip()
     if pref_url.startswith("http") and _score_fa_page(pref_url) > 0:
@@ -903,83 +1065,71 @@ async def _download_persian_mp3_via_serper(meta: dict) -> tuple[bytes, str, str]
         for sc, u in scored_pages:
             if sc > 0 and u.startswith("http") and u not in pages:
                 pages.append(u)
-            if len(pages) >= 5:
+            if len(pages) >= 4:
                 break
 
     if not pages:
         return None
 
     want_remix = bool(meta.get("is_remix"))
-    mp3_re = re.compile(r"https?://[^\s\"'<>\\]+?\.mp3(?:\?[^\s\"'<>\\]*)?", re.IGNORECASE)
+    batches = await asyncio.gather(
+        *(_scrape_mp3_links_from_page(u, want_remix) for u in pages[:4]),
+        return_exceptions=True,
+    )
 
-    for page_url in pages[:5]:
+    candidates: list[tuple[int, str, str]] = []
+    seen_u = set()
+    for batch in batches:
+        if not isinstance(batch, list):
+            continue
+        for sc, mp3_u, ref_page in batch:
+            if mp3_u not in seen_u:
+                seen_u.add(mp3_u)
+                candidates.append((sc, mp3_u, ref_page))
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+
+    for _, mp3_url, ref_page in candidates[:4]:
         try:
-            page_resp = await _get_http().get(page_url, timeout=8.0)
-            if page_resp.status_code != 200 or not page_resp.text:
-                continue
-            raw_links = mp3_re.findall(page_resp.text)
-            if not raw_links:
-                continue
-
-            unique_links: list[str] = []
-            for lnk in raw_links:
-                clean_lnk = html_unescape(lnk).strip()
-                if clean_lnk not in unique_links:
-                    unique_links.append(clean_lnk)
-
-            candidates = sorted(
-                [(_score_mp3_link(u, want_remix), u) for u in unique_links],
-                key=lambda x: x[0],
-                reverse=True,
-            )
-
-            for sc, mp3_url in candidates[:3]:
-                if sc < 0:
+            async with _get_http().stream(
+                "GET", mp3_url, headers={**_BROWSER_HEADERS, "Referer": ref_page}, timeout=22.0
+            ) as r:
+                if r.status_code != 200:
                     continue
-                try:
-                    async with _get_http().stream(
-                        "GET", mp3_url, headers={**_BROWSER_HEADERS, "Referer": page_url}, timeout=25.0
-                    ) as r:
-                        if r.status_code != 200:
-                            continue
-                        ctype = (r.headers.get("content-type") or "").lower()
-                        if "text/html" in ctype:
-                            continue
-                        clen = int(r.headers.get("content-length") or 0)
-                        if clen > MAX_MUSIC_BYTES:
-                            continue
+                ctype = (r.headers.get("content-type") or "").lower()
+                if "text/html" in ctype:
+                    continue
+                clen = int(r.headers.get("content-length") or 0)
+                if clen > MAX_MUSIC_BYTES:
+                    continue
 
-                        buf = bytearray()
-                        too_big = False
-                        async for chunk in r.aiter_bytes(chunk_size=65536):
-                            buf.extend(chunk)
-                            if len(buf) > MAX_MUSIC_BYTES:
-                                too_big = True
-                                break
-                        if too_big or len(buf) < MIN_MUSIC_BYTES:
-                            continue
+                buf = bytearray()
+                too_big = False
+                async for chunk in r.aiter_bytes(chunk_size=131072):
+                    buf.extend(chunk)
+                    if len(buf) > MAX_MUSIC_BYTES:
+                        too_big = True
+                        break
+                if too_big or len(buf) < MIN_MUSIC_BYTES:
+                    continue
 
-                        data = bytes(buf)
-                        if not (data[:3] == b"ID3" or (data[0] == 0xFF and (data[1] & 0xE0) == 0xE0)):
-                            continue
+                data = bytes(buf)
+                if not (data[:3] == b"ID3" or (data[0] == 0xFF and (data[1] & 0xE0) == 0xE0)):
+                    continue
 
-                        dur = await _probe_audio_duration(data, ".mp3")
-                        if dur is not None and (dur < MIN_DURATION_SEC or dur > MAX_DURATION_SEC):
-                            logger.info("Skipping Serper MP3 due to duration=%ss: %s", dur, mp3_url[:80])
-                            continue
+                dur = await _probe_audio_duration(data, ".mp3")
+                if dur is not None and (dur < MIN_DURATION_SEC or dur > MAX_DURATION_SEC):
+                    continue
 
-                        logger.info("Music downloaded via Serper Persian MP3 (%d KB)", len(data) // 1024)
-                        return data, ".mp3", "Serper Direct MP3"
-                except Exception as dl_exc:
-                    logger.warning("Direct MP3 download failed (%s): %s", mp3_url[:70], dl_exc)
-        except Exception as pg_exc:
-            logger.warning("Page scrape failed (%s): %s", page_url[:70], pg_exc)
+                return data, ".mp3", "Serper Parallel MP3"
+        except Exception as dl_exc:
+            logger.debug("Direct MP3 download failed (%s): %s", mp3_url[:70], dl_exc)
 
     return None
 
 
 # ==============================================================================
-# ۵. لایه دوم و سوم دانلود: SoundCloud (اصلی) و YouTube (پشتیبان) با yt-dlp
+# ۵. لایه دوم و سوم دانلود: SoundCloud و YouTube با جستجوی سبک extract_flat
 # ==============================================================================
 def _prepare_yt_cookies_file() -> str | None:
     if not YT_COOKIES_B64:
@@ -1001,14 +1151,15 @@ def _ytdlp_search_and_download_sync(
     if yt_dlp is None:
         return None
 
-    cookie_file = _prepare_yt_cookies_file() if search_prefix.startswith("yt") else None
+    is_yt = search_prefix.startswith("yt")
+    cookie_file = _prepare_yt_cookies_file() if is_yt else None
     base_opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "socket_timeout": 15,
+        "socket_timeout": 12,
         "retries": 2,
-        "extract_flat": False,
+        "extract_flat": "in_playlist",
         "ignoreerrors": True,
     }
     if cookie_file:
@@ -1020,17 +1171,28 @@ def _ytdlp_search_and_download_sync(
                 info = ydl.extract_info(f"{search_prefix}:{query}", download=False)
             entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)] if isinstance(info, dict) else []
         except Exception as exc:
-            logger.warning("yt-dlp search (%s) failed: %s", search_prefix, exc)
+            logger.warning("yt-dlp flat search (%s) failed: %s", search_prefix, exc)
             return None
 
         best_entry = None
+        best_url = ""
         best_score = -100
         for e in entries:
-            dur = e.get("duration") or 0
-            if dur < MIN_DURATION_SEC or dur > MAX_DURATION_SEC:
+            url = str(e.get("webpage_url") or e.get("url") or "").strip()
+            if not url:
+                vid_id = str(e.get("id") or "").strip()
+                if is_yt and vid_id:
+                    url = f"https://www.youtube.com/watch?v={vid_id}"
+                else:
+                    continue
+            if is_yt and not url.startswith("http"):
+                url = f"https://www.youtube.com/watch?v={url}"
+
+            dur = int(float(e.get("duration") or 0))
+            if dur > 0 and (dur < MIN_DURATION_SEC or dur > MAX_DURATION_SEC):
                 continue
             title_low = str(e.get("title") or "").lower()
-            uploader_low = str(e.get("uploader") or "").lower()
+            uploader_low = str(e.get("uploader") or e.get("channel") or "").lower()
             combined = f"{title_low} {uploader_low}"
             if not want_remix and any(w in title_low for w in ("remix", "slowed", "reverb", "8d", "cover", "karaoke", "instrumental")):
                 continue
@@ -1040,23 +1202,21 @@ def _ytdlp_search_and_download_sync(
             if score > best_score:
                 best_score = score
                 best_entry = e
+                best_url = url
 
-        if not best_entry:
-            return None
-
-        target_url = best_entry.get("webpage_url") or best_entry.get("url")
-        if not target_url:
+        if not best_entry or not best_url:
             return None
 
         dl_opts = {
             **base_opts,
+            "extract_flat": False,
             "format": "bestaudio[ext=mp3][filesize<20M]/bestaudio[filesize<20M]/bestaudio/best",
             "max_filesize": MAX_MUSIC_BYTES,
             "outtmpl": os.path.join(tmpdir, "track.%(ext)s"),
         }
         try:
             with yt_dlp.YoutubeDL(dl_opts) as ydl:
-                ydl.download([target_url])
+                dl_info = ydl.extract_info(best_url, download=True)
         except Exception as exc:
             logger.warning("yt-dlp download (%s) failed: %s", search_prefix, exc)
             return None
@@ -1069,7 +1229,7 @@ def _ytdlp_search_and_download_sync(
                 with open(fpath, "rb") as f:
                     raw_bytes = f.read()
                 ext = os.path.splitext(fname)[1].lower() or ".mp3"
-                thumb_url = str(best_entry.get("thumbnail") or "")
+                thumb_url = str((dl_info or {}).get("thumbnail") or best_entry.get("thumbnail") or "")
                 return raw_bytes, ext, thumb_url
     return None
 
@@ -1106,12 +1266,11 @@ async def _probe_audio_duration(audio_bytes: bytes, ext: str = ".mp3") -> int | 
 
 
 async def _download_cover_and_thumbnail(cover_url: str) -> tuple[bytes | None, bytes | None]:
-    """دانلود کاور اصلی و ساخت نسخه ۳۲۰×۳۲۰ استاندارد تلگرام با ffmpeg"""
     if not cover_url or not cover_url.startswith("http"):
         return None, None
     in_path, thumb_path = "", ""
     try:
-        resp = await _get_http().get(cover_url, timeout=10.0)
+        resp = await _get_http().get(cover_url, timeout=8.0)
         if resp.status_code != 200 or len(resp.content) < 2048 or len(resp.content) > 5 * 1024 * 1024:
             return None, None
         raw_cover = resp.content
@@ -1152,10 +1311,6 @@ async def _rewrite_mp3_tags_with_ffmpeg(
     title_en: str,
     cover_bytes: bytes | None,
 ) -> tuple[bytes, int | None]:
-    """
-    پاک‌سازی کامل تگ‌های سایت‌های منبع و ثبت دائمی:
-    Title = نام انگلیسی آهنگ | Artist = @AIOctabot | Album = @AIOctabot + کاور تمیز
-    """
     in_path, cover_path, out_path = "", "", ""
     try:
         with tempfile.NamedTemporaryFile(suffix=ext or ".mp3", dir="/tmp", delete=False) as f:
@@ -1218,7 +1373,7 @@ async def _rewrite_mp3_tags_with_ffmpeg(
             if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) >= MIN_MUSIC_BYTES:
                 success = True
                 break
-            logger.warning("ffmpeg tag attempt (cover=%s, codec=%s) failed: %s", use_cover, codec, err.decode(errors="ignore")[:140])
+            logger.warning("ffmpeg tag attempt failed: %s", err.decode(errors="ignore")[:140])
 
         if not success:
             raise RuntimeError("تبدیل و تگ‌گذاری فایل صوتی با ffmpeg ناموفق بود.")
@@ -1237,29 +1392,62 @@ async def _rewrite_mp3_tags_with_ffmpeg(
 
 
 # ==============================================================================
-# ۷. تابع اصلی یکپارچه: جستجو، دانلود چندلایه، تگ‌گذاری و آماده‌سازی خروجی
+# ۷. تابع اصلی یکپارچه: آرشیو دائمی دوکلیدی + کش + دانلود چندلایه موازی
 # ==============================================================================
 async def find_and_prepare_music(req: dict) -> dict:
     """
     خروجی دیکشنری آماده برای ارسال در تلگرام:
-    - cached_file_id (در صورت وجود در کش یکپارچه Redis) یا mp3_bytes + thumb_bytes
-    - title_en (تضمین‌شده به انگلیسی)
-    - artist_en, artist_display, title_display, duration, engine
+    - archive_channel_id / archive_message_id (در صورت وجود در آرشیو دائمی مشترک — ۰ بایت مصرف Railway)
+    - cached_file_id (در صورت وجود در کش file_id)
+    - یا mp3_bytes + thumb_bytes برای آپلود و بایگانی ارگانیک
     """
     global _last_music_search_error
     meta = await enrich_track_metadata(req)
     title_en = meta["song_title_en"]
     artist_en = meta.get("artist_en") or ""
-    title_display = meta.get("song_title_fa") or title_en
-    artist_display = meta.get("artist_fa") or artist_en
+    title_fa = str(meta.get("song_title_fa") or "").strip()
+    artist_fa = str(meta.get("artist_fa") or "").strip()
+    shazam_key = str(meta.get("shazam_key") or "").strip()
+    title_display = title_fa or title_en
+    artist_display = artist_fa or artist_en
 
-    # لایه ۰: بررسی کش یکپارچه Redis (زیر ۱ ثانیه)
+    # لایه ۰-الف: بررسی فوری آرشیو دائمی دوکلیدی (مشترک بین هر دو ربات، زیر ۲۰۰ms)
+    if not req.get("_skip_archive"):
+        arch = await lookup_permanent_music_archive(
+            artist_en=artist_en,
+            title_en=title_en,
+            artist_fa=artist_fa,
+            title_fa=title_fa,
+            shazam_key=shazam_key,
+        )
+        if arch and arch.get("channel_id") and arch.get("message_id"):
+            return {
+                "archive_channel_id": int(arch["channel_id"]),
+                "archive_message_id": int(arch["message_id"]),
+                "cached_file_id": None,
+                "shazam_key": str(arch.get("shazam_key") or shazam_key),
+                "title_en": title_en,
+                "artist_en": artist_en,
+                "title_fa": title_fa,
+                "artist_fa": artist_fa,
+                "title_display": str(arch.get("title") or title_display),
+                "artist_display": str(arch.get("artist") or artist_display),
+                "duration": int(arch.get("duration") or 0) or None,
+                "engine": "Permanent Music Archive (Instant)",
+            }
+
+    # لایه ۰-ب: بررسی کش file_id اختصاصی ربات اصلی در Redis
     cached = await get_cached_music_entry(artist_en, title_en)
     if cached and cached.get("file_id"):
         return {
+            "archive_channel_id": 0,
+            "archive_message_id": 0,
             "cached_file_id": cached["file_id"],
+            "shazam_key": shazam_key,
             "title_en": cached.get("title_en") or cached.get("title") or title_en,
             "artist_en": artist_en,
+            "title_fa": title_fa,
+            "artist_fa": artist_fa,
             "title_display": cached.get("title_display") or cached.get("title") or title_display,
             "artist_display": cached.get("artist_display") or cached.get("artist") or artist_display,
             "duration": cached.get("duration"),
@@ -1271,13 +1459,13 @@ async def find_and_prepare_music(req: dict) -> dict:
     engine = ""
     fallback_cover_url = meta.get("cover_url") or ""
 
-    # لایه ۱: آهنگ‌های ایرانی از Serper Direct MP3
+    # لایه ۱: آهنگ‌های ایرانی با اسکرپ موازی Serper
     if meta.get("is_persian"):
         res_fa = await _download_persian_mp3_via_serper(meta)
         if res_fa:
             raw_audio, ext, engine = res_fa
 
-    # لایه ۲: SoundCloud با yt-dlp (اصلی برای خارجی + پشتیبان قوی برای ایرانی)
+    # لایه ۲: SoundCloud با yt-dlp (جستجوی سبک extract_flat)
     if raw_audio is None and yt_dlp is not None:
         sc_query = f"{artist_en} {title_en}".strip() or meta.get("raw_query", "")
         target_tokens = set(re.findall(r"[a-z0-9]+", sc_query.lower()))
@@ -1294,7 +1482,7 @@ async def find_and_prepare_music(req: dict) -> dict:
             if not fallback_cover_url and sc_thumb:
                 fallback_cover_url = sc_thumb
 
-    # لایه ۲.۵: اگر خارجی بود یا ساندکلود پیدا نکرد، شانس دوم روی Serper
+    # لایه ۲.۵: شانس دوم روی Serper برای آهنگ‌های غیرایرانی
     if raw_audio is None and not meta.get("is_persian") and SERPER_API_KEYS:
         res_web = await _download_persian_mp3_via_serper({
             **meta,
@@ -1332,15 +1520,21 @@ async def find_and_prepare_music(req: dict) -> dict:
     _last_music_search_error = ""
 
     return {
+        "archive_channel_id": 0,
+        "archive_message_id": 0,
         "cached_file_id": None,
+        "shazam_key": shazam_key,
+        "cover_url": fallback_cover_url,
         "mp3_bytes": final_mp3,
         "thumb_bytes": thumb_bytes,
         "title_en": title_en,
         "artist_en": artist_en,
+        "title_fa": title_fa,
+        "artist_fa": artist_fa,
         "title_display": title_display,
         "artist_display": artist_display,
         "duration": duration,
         "engine": engine,
     }
 
-# ED_OF_MUSIC_SEARCH_FILE
+# END_OF_MUSIC_SEARCH_FILE
