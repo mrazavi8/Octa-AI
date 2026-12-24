@@ -75,6 +75,7 @@ from services.music_recognize import (
 )
 from services.music_search import (
     build_fallback_music_request,
+    close_music_search_http,
     detect_music_search_request,
     fetch_track_options,
     find_and_prepare_music,
@@ -82,6 +83,7 @@ from services.music_search import (
     get_music_search_status,
     is_explicit_music_download_intent,
     save_cached_music_entry,
+    save_permanent_archive_entry,
 )
 from services.router import route_intent
 from services.social_worker import (
@@ -396,6 +398,7 @@ async def _post_shutdown(application) -> None:
         close_media_http(),
         close_voices_http(),
         close_social_worker_http(),
+        close_music_search_http(),
         return_exceptions=True,
     )
 
@@ -1295,8 +1298,51 @@ async def _voice_recording_indicator(
 
 
 # ==============================================================================
-# بخش 0: ارسال موزیک واقعی + دکمه موزیک زیر محتوای سوشال + حالت کافه
+# بخش 0: ارسال موزیک واقعی (آرشیو دائمی دوکلیدی + بایگانی ارگانیک) + دکمه موزیک
 # ==============================================================================
+async def _archive_found_music_bg(
+    bot,
+    src_chat_id: int,
+    src_msg_id: int,
+    res: dict,
+    req: dict,
+) -> None:
+    """بایگانی ارگانیک موزیک‌های یافت‌شده در @AIOctabot داخل کانال آرشیو مشترک."""
+    raw_ch = (os.getenv("MUSIC_ARCHIVE_CHANNEL_ID") or os.getenv("BRIDGE_CHANNEL_ID") or "").strip()
+    try:
+        archive_ch = int(raw_ch) if raw_ch else 0
+    except ValueError:
+        archive_ch = 0
+    if not archive_ch or not src_chat_id or not src_msg_id:
+        return
+    try:
+        title_disp = res.get("title_display") or res.get("title_en") or "Music"
+        artist_disp = res.get("artist_display") or res.get("artist_en") or ""
+        arch_cap = f"🎵 {artist_disp} - {title_disp}".strip(" -")
+        copied = await bot.copy_message(
+            chat_id=archive_ch,
+            from_chat_id=src_chat_id,
+            message_id=src_msg_id,
+            caption=arch_cap[:1024],
+        )
+        arch_mid = int(getattr(copied, "message_id", 0) or 0)
+        if arch_mid:
+            await save_permanent_archive_entry(
+                channel_id=archive_ch,
+                message_id=arch_mid,
+                artist_en=str(res.get("artist_en") or ""),
+                title_en=str(res.get("title_en") or ""),
+                artist_fa=str(res.get("artist_fa") or req.get("artist_fa") or ""),
+                title_fa=str(res.get("title_fa") or req.get("song_title_fa") or ""),
+                shazam_key=str(res.get("shazam_key") or req.get("shazam_key") or ""),
+                duration=int(res.get("duration") or 0),
+                cover_url=str(res.get("cover_url") or req.get("cover_url") or ""),
+                source="organic_main",
+            )
+    except Exception as exc:
+        logger.debug("Organic archive from main bot skipped: %s", exc)
+
+
 async def _deliver_found_music(
     bot,
     chat_id: int,
@@ -1332,49 +1378,80 @@ async def _deliver_found_music(
         filename = f"{safe_fname} - {BOT_USERNAME}.mp3"
 
         draft_stop_event.set()
-        if res.get("cached_file_id"):
-            sent = await _tg_retry(
-                lambda: bot.send_audio(
-                    chat_id=chat_id,
-                    audio=res["cached_file_id"],
-                    caption=caption,
-                    parse_mode=ParseMode.HTML,
-                    reply_to_message_id=reply_to_id,
-                ),
-                retries=3,
-            )
-        else:
-            sent = await _tg_retry(
-                lambda: bot.send_audio(
-                    chat_id=chat_id,
-                    audio=io.BytesIO(res["mp3_bytes"]),
-                    filename=filename,
-                    title=title_en,
-                    performer=BOT_USERNAME,
-                    duration=res.get("duration") or None,
-                    thumbnail=io.BytesIO(res["thumb_bytes"]) if res.get("thumb_bytes") else None,
-                    caption=caption,
-                    parse_mode=ParseMode.HTML,
-                    reply_to_message_id=reply_to_id,
-                    write_timeout=120,
-                    read_timeout=60,
-                ),
-                retries=3,
-            )
-            if sent.audio and sent.audio.file_id:
-                _fire_and_forget(
-                    save_cached_music_entry(
-                        res.get("artist_en", ""),
-                        title_en,
-                        {
-                            "file_id": sent.audio.file_id,
-                            "title_en": title_en,
-                            "title_display": title_disp,
-                            "artist_display": artist_disp,
-                            "duration": res.get("duration"),
-                        },
-                    )
+        delivered_from_archive = False
+
+        # ۱) ارسال آنی از کانال آرشیو دائمی مشترک (۰ بایت مصرف Railway)
+        arch_ch = int(res.get("archive_channel_id") or 0)
+        arch_mid = int(res.get("archive_message_id") or 0)
+        if arch_ch and arch_mid:
+            try:
+                await _tg_retry(
+                    lambda: bot.copy_message(
+                        chat_id=chat_id,
+                        from_chat_id=arch_ch,
+                        message_id=arch_mid,
+                        caption=caption,
+                        parse_mode=ParseMode.HTML,
+                        reply_to_message_id=reply_to_id,
+                    ),
+                    retries=2,
                 )
+                delivered_from_archive = True
+            except TelegramError as exc:
+                logger.warning("Archive copy_message failed (%s); falling back to live download", exc)
+                res = await find_and_prepare_music({**req, "_skip_archive": True})
+                title_en = res["title_en"]
+                title_disp = res.get("title_display") or title_en
+                artist_disp = res.get("artist_display") or ""
+                header_line = f"{title_disp} — {artist_disp}" if artist_disp else title_disp
+                caption = f"🎵 <b>{html.escape(header_line)}</b>\n🤖 {BOT_USERNAME}"
+
+        if not delivered_from_archive:
+            if res.get("cached_file_id"):
+                await _tg_retry(
+                    lambda: bot.send_audio(
+                        chat_id=chat_id,
+                        audio=res["cached_file_id"],
+                        caption=caption,
+                        parse_mode=ParseMode.HTML,
+                        reply_to_message_id=reply_to_id,
+                    ),
+                    retries=3,
+                )
+            else:
+                sent = await _tg_retry(
+                    lambda: bot.send_audio(
+                        chat_id=chat_id,
+                        audio=io.BytesIO(res["mp3_bytes"]),
+                        filename=filename,
+                        title=title_en,
+                        performer=BOT_USERNAME,
+                        duration=res.get("duration") or None,
+                        thumbnail=io.BytesIO(res["thumb_bytes"]) if res.get("thumb_bytes") else None,
+                        caption=caption,
+                        parse_mode=ParseMode.HTML,
+                        reply_to_message_id=reply_to_id,
+                        write_timeout=120,
+                        read_timeout=60,
+                    ),
+                    retries=3,
+                )
+                if sent.audio and sent.audio.file_id:
+                    _fire_and_forget(
+                        save_cached_music_entry(
+                            res.get("artist_en", ""),
+                            title_en,
+                            {
+                                "file_id": sent.audio.file_id,
+                                "title_en": title_en,
+                                "title_display": title_disp,
+                                "artist_display": artist_disp,
+                                "duration": res.get("duration"),
+                            },
+                        )
+                    )
+                if sent and sent.message_id:
+                    _fire_and_forget(_archive_found_music_bg(bot, chat_id, sent.message_id, res, req))
 
         rec_tag = f" via {req['recognized_by']}" if req.get("recognized_by") else ""
         last_success_info = f"Music Search ({res['engine']}{rec_tag} | {title_en})"
@@ -4457,7 +4534,7 @@ def main() -> None:
     app.add_handler(
         CallbackQueryHandler(
             handle_social_callback,
-            pattern=r"^soc_(rec|cap|hd|cancel|720|1080|mp3):",
+            pattern=r"^soc_(rec|cap|hd|cancel|720|1080|mp3|mretry):",
         )
     )
     supported_filters = (
