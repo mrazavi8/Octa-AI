@@ -1421,7 +1421,7 @@ async def _deliver_found_music(
             else:
                 sent = await _tg_retry(
                     lambda: bot.send_audio(
-        async def _deliver_found_music(
+async def _deliver_found_music(
     bot,
     chat_id: int,
     user_id: int,
