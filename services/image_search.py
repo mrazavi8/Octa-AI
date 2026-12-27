@@ -9,16 +9,17 @@ import re
 import tempfile
 import time
 import urllib.parse
-from collections import deque
+from collections import OrderedDict, deque
 
 import httpx
 
-from config import clean_env
+from config import clean_api_key_list
 
 try:
-    from PIL import Image
+    from PIL import Image, ImageOps
 except ImportError:
     Image = None
+    ImageOps = None
 
 logger = logging.getLogger(__name__)
 
@@ -27,9 +28,13 @@ COOLDOWN_SECONDS = 3600
 
 MIN_IMAGE_BYTES = 12 * 1024           # حداقل ۱۲ کیلوبایت
 MAX_DOWNLOAD_BYTES = 9 * 1024 * 1024  # حداکثر ۹ مگابایت
+MAX_TELEGRAM_SIDE = 2560              # سقف امن ضلع تصویر برای ارسال سریع و بدون خطا در تلگرام
+MIN_VALID_SIDE = 160                  # رد کردن آیکون‌ها و بنرهای خیلی کوچک
+MAX_ASPECT_RATIO = 5.0                # رد کردن تصاویر بیش‌ازحد کشیده که تلگرام رد می‌کند
 MIN_DIMENSION = 350
 
 MAX_TRACKED_USERS = 1000
+MAX_QUERY_PAGES = 4000
 MAX_SENT_PER_USER = 150               # نگهداری تا ۱۵۰ عکس آخر هر کاربر برای جلوگیری از تکرار
 QUERY_PAGE_TTL = 1800                 # ۳۰ دقیقه نگهداری شماره صفحه برای هر کوئری
 MAX_PAGE_DEPTH = 4                    # حداکثر ۴ صفحه برای یک موضوع
@@ -55,33 +60,23 @@ BROWSER_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/131.0.0.0 Safari/537.36"
+        "Chrome/132.0.0.0 Safari/537.36"
     ),
     "Accept": "image/jpeg,image/png,image/webp,image/*,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9,fa;q=0.8",
 }
 
-
-def _load_serper_keys() -> list[str]:
-    raw = clean_env("SERPER_API_KEYS")
-    keys = [k.strip() for k in raw.split(",") if k.strip()]
-    single = clean_env("SERPER_API_KEY")
-    if single and single not in keys:
-        keys.append(single)
-    return keys
-
-
-SERPER_KEY_POOL: list[str] = _load_serper_keys()
+SERPER_KEY_POOL: list[str] = clean_api_key_list("SERPER_API_KEYS", "SERPER_API_KEY")
 _serper_rr: int = 0
 _serper_cooldowns: dict[str, float] = {}
 _search_http: httpx.AsyncClient | None = None
 _search_http_loop_id: int | None = None
 
-# حافظه ضدتکرار برای هر کاربر (URL، هش MD5 و dHash تصویری)
-_user_sent_urls: dict[int, deque[str]] = {}
+# حافظه ضدتکرار LRU برای هر کاربر (URL، هش MD5 و dHash تصویری)
+_user_sent_urls: OrderedDict[int, deque[str]] = OrderedDict()
 _user_sent_hashes: dict[int, deque[str]] = {}
 _user_sent_dhashes: dict[int, deque[int]] = {}
-_user_query_pages: dict[tuple[int, str], tuple[int, float]] = {}
+_user_query_pages: OrderedDict[tuple[int, str], tuple[int, float]] = OrderedDict()
 
 
 def _get_http() -> httpx.AsyncClient:
@@ -118,24 +113,29 @@ def get_image_search_status() -> str:
 
 
 def _prune_user_caches() -> None:
-    if len(_user_sent_urls) > MAX_TRACKED_USERS:
-        oldest = next(iter(_user_sent_urls))
-        _user_sent_urls.pop(oldest, None)
-        _user_sent_hashes.pop(oldest, None)
-        _user_sent_dhashes.pop(oldest, None)
-    if len(_user_query_pages) > MAX_TRACKED_USERS * 4:
+    while len(_user_sent_urls) > MAX_TRACKED_USERS:
+        oldest_uid, _ = _user_sent_urls.popitem(last=False)
+        _user_sent_hashes.pop(oldest_uid, None)
+        _user_sent_dhashes.pop(oldest_uid, None)
+
+    if len(_user_query_pages) > MAX_QUERY_PAGES:
         now = time.monotonic()
         expired = [k for k, (_, ts) in _user_query_pages.items() if now - ts > QUERY_PAGE_TTL]
         for k in expired:
             _user_query_pages.pop(k, None)
+        while len(_user_query_pages) > MAX_QUERY_PAGES:
+            _user_query_pages.popitem(last=False)
 
 
 def _get_user_memory(user_id: int) -> tuple[deque[str], deque[str], deque[int]]:
+    if user_id in _user_sent_urls:
+        _user_sent_urls.move_to_end(user_id)
+        return _user_sent_urls[user_id], _user_sent_hashes[user_id], _user_sent_dhashes[user_id]
+
+    _user_sent_urls[user_id] = deque(maxlen=MAX_SENT_PER_USER)
+    _user_sent_hashes[user_id] = deque(maxlen=MAX_SENT_PER_USER)
+    _user_sent_dhashes[user_id] = deque(maxlen=MAX_SENT_PER_USER)
     _prune_user_caches()
-    if user_id not in _user_sent_urls:
-        _user_sent_urls[user_id] = deque(maxlen=MAX_SENT_PER_USER)
-        _user_sent_hashes[user_id] = deque(maxlen=MAX_SENT_PER_USER)
-        _user_sent_dhashes[user_id] = deque(maxlen=MAX_SENT_PER_USER)
     return _user_sent_urls[user_id], _user_sent_hashes[user_id], _user_sent_dhashes[user_id]
 
 
@@ -157,7 +157,10 @@ def _get_start_page(user_id: int, query: str) -> int:
     now = time.monotonic()
     entry = _user_query_pages.get(key)
     if entry and (now - entry[1]) <= QUERY_PAGE_TTL:
+        _user_query_pages.move_to_end(key)
         return entry[0]
+    if entry:
+        _user_query_pages.pop(key, None)
     return 1
 
 
@@ -165,6 +168,8 @@ def _advance_query_page(user_id: int, query: str, last_page: int) -> None:
     key = (user_id, _normalize_query(query))
     next_page = last_page + 1 if last_page < MAX_PAGE_DEPTH else 1
     _user_query_pages[key] = (next_page, time.monotonic())
+    _user_query_pages.move_to_end(key)
+    _prune_user_caches()
 
 
 def _dhash_from_gray_9x8(pixels) -> int:
@@ -176,18 +181,22 @@ def _dhash_from_gray_9x8(pixels) -> int:
     return bits
 
 
-async def _compute_dhash(data: bytes) -> int | None:
-    """محاسبه اثرانگشت تصویری ۶۴ بیتی (ابتدا با Pillow و در صورت نبود آن، با ffmpeg)"""
-    if Image is not None:
+async def _terminate_proc(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    try:
+        proc.terminate()
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+    except Exception:
         try:
-            resample = getattr(Image, "Resampling", Image).LANCZOS
-            with Image.open(io.BytesIO(data)) as im:
-                im = im.convert("L").resize((9, 8), resample)
-                return _dhash_from_gray_9x8(list(im.getdata()))
+            proc.kill()
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
         except Exception:
             pass
 
-    # پشتیبان سریع با ffmpeg (بدون نیاز به نصب کتابخانه اضافه)
+
+async def _compute_dhash_ffmpeg(data: bytes) -> int | None:
+    """پشتیبان سریع محاسبه dHash با ffmpeg در صورت نبود Pillow"""
     try:
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-v", "error", "-i", "pipe:0",
@@ -197,7 +206,11 @@ async def _compute_dhash(data: bytes) -> int | None:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        out, _ = await asyncio.wait_for(proc.communicate(input=data), timeout=4.0)
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(input=data), timeout=4.0)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            await _terminate_proc(proc)
+            return None
         if proc.returncode == 0 and len(out) == 72:
             return _dhash_from_gray_9x8(out)
     except Exception:
@@ -260,11 +273,16 @@ async def _convert_webp_to_jpeg(webp_bytes: bytes) -> bytes | None:
             in_path = f.name
         out_path = f"{in_path}.jpg"
         proc = await asyncio.create_subprocess_exec(
-            "ffmpeg", "-y", "-i", in_path, "-frames:v", "1", "-q:v", "3", out_path,
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-i", in_path, "-frames:v", "1", "-q:v", "3", out_path,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        await asyncio.wait_for(proc.communicate(), timeout=8.0)
+        try:
+            await asyncio.wait_for(proc.communicate(), timeout=8.0)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            await _terminate_proc(proc)
+            return None
         if proc.returncode == 0 and os.path.exists(out_path):
             with open(out_path, "rb") as f_out:
                 jpg = f_out.read()
@@ -282,26 +300,92 @@ async def _convert_webp_to_jpeg(webp_bytes: bytes) -> bytes | None:
     return None
 
 
-async def _download_valid_image(url: str) -> bytes | None:
+def _validate_normalize_and_hash_sync(data: bytes, fmt: str) -> tuple[bytes, int] | None:
+    """
+    اعتبارسنجی کامل تصویر، تبدیل WebP/عکس‌های حجیم به JPEG استاندارد تلگرام و محاسبه dHash
+    در یک مرحله واحد داخل ترد جداگانه (بدون بلوکه‌کردن Event Loop).
+    """
+    if Image is None:
+        return None
+    try:
+        resample = getattr(Image, "Resampling", Image).LANCZOS
+        with Image.open(io.BytesIO(data)) as im:
+            im.load()
+            if ImageOps is not None:
+                im = ImageOps.exif_transpose(im)
+            w, h = im.size
+            if w < MIN_VALID_SIDE or h < MIN_VALID_SIDE:
+                return None
+            if (max(w, h) / max(1, min(w, h))) > MAX_ASPECT_RATIO:
+                return None
+
+            dhash = _dhash_from_gray_9x8(list(im.convert("L").resize((9, 8), resample).getdata()))
+
+            needs_reencode = (
+                fmt == "webp"
+                or max(w, h) > MAX_TELEGRAM_SIDE
+                or (w + h) > 9500
+                or len(data) > 4_500_000
+            )
+            if not needs_reencode:
+                return data, dhash
+
+            rgb = im.convert("RGB")
+            if max(rgb.size) > MAX_TELEGRAM_SIDE:
+                rgb.thumbnail((MAX_TELEGRAM_SIDE, MAX_TELEGRAM_SIDE), resample)
+            out = io.BytesIO()
+            rgb.save(out, format="JPEG", quality=88, optimize=True)
+            final_bytes = out.getvalue()
+            if len(final_bytes) < MIN_IMAGE_BYTES:
+                return None
+            return final_bytes, dhash
+    except Exception:
+        return None
+
+
+async def _download_valid_image(url: str) -> tuple[bytes, int | None] | None:
+    """دانلود استریمی با محدودیت سخت حافظه + اعتبارسنجی ابعاد و محاسبه هم‌زمان dHash"""
     if _is_blocked_url(url):
         return None
     try:
         parsed = urllib.parse.urlparse(url)
         headers = dict(BROWSER_HEADERS)
         headers["Referer"] = f"{parsed.scheme}://{parsed.netloc}/"
-        resp = await _get_http().get(url, headers=headers, timeout=7.5)
-        if resp.status_code != 200:
-            return None
-        data = resp.content
-        if len(data) < MIN_IMAGE_BYTES or len(data) > MAX_DOWNLOAD_BYTES:
+
+        async with _get_http().stream("GET", url, headers=headers, timeout=7.5) as resp:
+            if resp.status_code != 200:
+                return None
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if "text/html" in ctype or "application/json" in ctype or "text/plain" in ctype:
+                return None
+            cl_raw = (resp.headers.get("content-length") or "").strip()
+            if cl_raw.isdigit() and int(cl_raw) > MAX_DOWNLOAD_BYTES:
+                return None
+
+            buf = bytearray()
+            async for chunk in resp.aiter_bytes(chunk_size=65536):
+                buf.extend(chunk)
+                if len(buf) > MAX_DOWNLOAD_BYTES:
+                    return None
+
+        if len(buf) < MIN_IMAGE_BYTES:
             return None
 
+        data = bytes(buf)
         fmt = _detect_image_format(data)
-        if fmt in ("jpeg", "png"):
-            return data
+        if fmt is None:
+            return None
+
+        if Image is not None:
+            return await asyncio.to_thread(_validate_normalize_and_hash_sync, data, fmt)
+
         if fmt == "webp":
-            return await _convert_webp_to_jpeg(data)
-        return None
+            converted = await _convert_webp_to_jpeg(data)
+            if not converted:
+                return None
+            data = converted
+        dhash = await _compute_dhash_ffmpeg(data)
+        return data, dhash
     except Exception:
         return None
 
@@ -333,7 +417,7 @@ async def _search_serper(query: str, num: int = 20, page: int = 1) -> tuple[list
     if not keys:
         return None
 
-    payload = {"q": query, "num": num}
+    payload: dict[str, object] = {"q": query, "num": num}
     if page > 1:
         payload["page"] = page
 
@@ -345,7 +429,7 @@ async def _search_serper(query: str, num: int = 20, page: int = 1) -> tuple[list
                 json=payload,
                 timeout=8.0,
             )
-            if resp.status_code in (400, 401, 403, 429):
+            if resp.status_code in (400, 401, 402, 403, 429):
                 logger.warning("Serper key #%d HTTP %d: %s", key_idx, resp.status_code, resp.text[:120])
                 _serper_cooldowns[api_key] = time.monotonic() + COOLDOWN_SECONDS
                 continue
@@ -456,14 +540,17 @@ async def _pick_unique_from_candidates(
         if len(picked) >= limit:
             break
         batch = fresh_high_res[i : i + 5]
-        results = await asyncio.gather(*(_download_valid_image(c["url"]) for c, _ in batch))
-        for (cand, norm_u), raw in zip(batch, results):
-            if not raw:
+        results = await asyncio.gather(
+            *(_download_valid_image(c["url"]) for c, _ in batch),
+            return_exceptions=True,
+        )
+        for (cand, norm_u), item_res in zip(batch, results):
+            if not isinstance(item_res, tuple):
                 continue
+            raw, dhash = item_res
             digest = hashlib.md5(raw).hexdigest()
             if digest in known_hashes:
                 continue
-            dhash = await _compute_dhash(raw)
             if _is_visually_duplicate(dhash, known_dhashes):
                 continue
 
@@ -493,13 +580,13 @@ async def _pick_unique_from_candidates(
             norm_t = _normalize_url(thumb)
             if norm_t in known_urls:
                 continue
-            raw = await _download_valid_image(thumb)
-            if not raw:
+            item_res = await _download_valid_image(thumb)
+            if not item_res:
                 continue
+            raw, dhash = item_res
             digest = hashlib.md5(raw).hexdigest()
             if digest in known_hashes:
                 continue
-            dhash = await _compute_dhash(raw)
             if _is_visually_duplicate(dhash, known_dhashes):
                 continue
 
@@ -556,14 +643,19 @@ async def search_and_download_images(
     # مرحله ۱: دریافت سریع لیست نتایج صفحه اول برای همه کوئری‌ها به‌صورت هم‌زمان
     start_pages = [_get_start_page(user_id, q) for q, _ in pairs]
     initial_searches = await asyncio.gather(
-        *(_search_candidates(q, page=pg) for (q, _), pg in zip(pairs, start_pages))
+        *(_search_candidates(q, page=pg) for (q, _), pg in zip(pairs, start_pages)),
+        return_exceptions=True,
     )
 
     photos: list[dict] = []
     engines: list[str] = []
 
     # مرحله ۲: دانلود و انتخاب نوبتی با حافظه زنده (تضمین صفر شدن عکس‌های تکراری در یک آلبوم)
-    for (q, lbl), start_pg, (candidates, engine) in zip(pairs, start_pages, initial_searches):
+    for (q, lbl), start_pg, search_out in zip(pairs, start_pages, initial_searches):
+        if isinstance(search_out, Exception):
+            logger.warning("Image search failed for %r: %s", q, search_out)
+            continue
+        candidates, engine = search_out
         last_page_used = start_pg
         picked: list[dict] = []
 
