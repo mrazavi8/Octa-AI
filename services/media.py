@@ -2,12 +2,11 @@ import asyncio
 import base64
 import io
 import logging
-import os
 
 import httpx
 from google import genai
 from google.genai import types
-from PIL import Image
+from PIL import Image, ImageOps
 
 from config import (
     BLAZE_IMAGE_MODEL,
@@ -20,13 +19,16 @@ from config import (
     PROVIDERS,
     TOOKEN_IMAGE_MODEL,
     blaze_client,
+    clean_env,
     groq_client,
     tooken_client,
 )
 
 logger = logging.getLogger(__name__)
-GEMINI_IMAGE_MODEL = os.getenv("GEMINI_IMAGE_MODEL", "").strip()
+GEMINI_IMAGE_MODEL = clean_env("GEMINI_IMAGE_MODEL")
 _genai = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+
+MAX_REMOTE_IMAGE_BYTES = 20 * 1024 * 1024
 
 _media_http: httpx.AsyncClient | None = None
 _media_http_loop_id: int | None = None
@@ -55,11 +57,19 @@ async def close_media_http() -> None:
             pass
     _media_http = None
     _media_http_loop_id = None
+    if _genai is not None:
+        aio_client = getattr(_genai, "aio", None)
+        aclose_fn = getattr(aio_client, "aclose", None)
+        if callable(aclose_fn):
+            try:
+                await aclose_fn()
+            except Exception:
+                pass
 
 
 def _detect_dimensions(prompt: str) -> tuple[str, int, int]:
     """تشخیص خودکار نسبت تصویر (عمودی، افقی یا مربعی) از متن کاربر"""
-    lp = prompt.lower()
+    lp = (prompt or "").lower()
     if any(k in lp for k in ("عمودی", "استوری", "ریلز", "پوستر", "والپیپر گوشی", "9:16", "portrait", "vertical")):
         return "1024x1536", 896, 1344
     if any(k in lp for k in ("افقی", "بنر", "کاور یوتیوب", "والپیپر دسکتاپ", "16:9", "landscape", "wide")):
@@ -89,43 +99,83 @@ async def enhance_prompt_to_english(prompt: str, is_edit: bool = False) -> str:
                     model=model,
                     messages=[{"role": "system", "content": sys_msg}, {"role": "user", "content": prompt}],
                     temperature=0.35,
+                    max_tokens=300,
                 ),
                 timeout=15.0,
             )
-            out = (resp.choices[0].message.content or "").strip().strip('"')
-            if out:
-                return out
+            if resp.choices and resp.choices[0].message:
+                out = (resp.choices[0].message.content or "").strip().strip('"')
+                if out:
+                    return out
         except Exception as exc:
             logger.warning("Translator %s failed: %s", name, exc)
     return prompt
 
 
 def _to_png(raw: bytes, max_side: int = 1024) -> bytes:
-    img = Image.open(io.BytesIO(raw)).convert("RGB")
-    img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-    out = io.BytesIO()
-    img.save(out, format="PNG")
-    return out.getvalue()
+    """تبدیل ایمن به PNG با اصلاح چرخش EXIF تصاویر موبایل"""
+    with Image.open(io.BytesIO(raw)) as im:
+        im = ImageOps.exif_transpose(im).convert("RGB")
+        im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+        out = io.BytesIO()
+        im.save(out, format="PNG")
+        return out.getvalue()
 
 
 async def _extract_openai_img(res) -> bytes:
-    item = res.data[0]
-    if getattr(item, "b64_json", None):
-        return base64.b64decode(item.b64_json)
-    if getattr(item, "url", None):
-        r = await _get_media_http().get(item.url, timeout=45.0)
-        r.raise_for_status()
-        return r.content
+    items = getattr(res, "data", None) or []
+    if not items:
+        raise RuntimeError("Empty image response")
+    item = items[0]
+    b64_data = getattr(item, "b64_json", None)
+    if b64_data:
+        raw = base64.b64decode(b64_data)
+        if len(raw) < 512:
+            raise RuntimeError("Corrupted base64 image response")
+        return raw
+
+    img_url = getattr(item, "url", None)
+    if img_url:
+        async with _get_media_http().stream("GET", img_url, timeout=45.0) as r:
+            r.raise_for_status()
+            cl_raw = (r.headers.get("content-length") or "").strip()
+            if cl_raw.isdigit() and int(cl_raw) > MAX_REMOTE_IMAGE_BYTES:
+                raise RuntimeError("Generated image too large")
+            buf = bytearray()
+            async for chunk in r.aiter_bytes(chunk_size=65536):
+                buf.extend(chunk)
+                if len(buf) > MAX_REMOTE_IMAGE_BYTES:
+                    raise RuntimeError("Generated image too large")
+        if len(buf) < 512:
+            raise RuntimeError("Empty downloaded image")
+        return bytes(buf)
+
     raise RuntimeError("Empty image response")
 
 
 def _parse_cf(resp: httpx.Response) -> bytes:
     if resp.headers.get("content-type", "").lower().startswith("image/"):
+        if len(resp.content) < 512:
+            raise RuntimeError("Empty CF image bytes")
         return resp.content
-    b64 = (resp.json().get("result") or {}).get("image")
+    try:
+        payload = resp.json()
+    except Exception as exc:
+        raise RuntimeError(f"Non-JSON CF response: {resp.text[:120]}") from exc
+    b64 = ((payload or {}).get("result") or {}).get("image") if isinstance(payload, dict) else None
     if not b64:
         raise RuntimeError(f"Bad CF response: {resp.text[:120]}")
-    return base64.b64decode(b64)
+    raw = base64.b64decode(b64)
+    if len(raw) < 512:
+        raise RuntimeError("Corrupted CF image payload")
+    return raw
+
+
+def _is_size_or_quality_param_error(exc: Exception) -> bool:
+    low = str(exc).lower()
+    if any(code in low for code in ("401", "402", "403", "429", "timeout", "timed out", "connection")):
+        return False
+    return any(w in low for w in ("size", "quality", "400", "invalid", "unsupported", "dimension"))
 
 
 async def _gemini_nano_image(prompt: str, source_images: list[bytes] | None = None) -> bytes:
@@ -140,10 +190,19 @@ async def _gemini_nano_image(prompt: str, source_images: list[bytes] | None = No
         ),
         timeout=75.0,
     )
-    for part in res.candidates[0].content.parts:
-        inline = getattr(part, "inline_data", None)
-        if inline and inline.data:
-            return inline.data
+    candidates = getattr(res, "candidates", None) or []
+    for cand in candidates:
+        content = getattr(cand, "content", None)
+        parts = getattr(content, "parts", None) or []
+        for part in parts:
+            inline = getattr(part, "inline_data", None)
+            data = getattr(inline, "data", None) if inline else None
+            if isinstance(data, bytes) and len(data) >= 512:
+                return data
+            if isinstance(data, str) and data.strip():
+                raw = base64.b64decode(data)
+                if len(raw) >= 512:
+                    return raw
     raise RuntimeError("No image returned from Gemini")
 
 
@@ -159,12 +218,20 @@ async def generate_image(user_prompt: str) -> tuple[bytes, str, str]:
                 continue
             try:
                 try:
-                    res = await tooken_client.images.generate(
-                        model=mdl, prompt=en, size=size_str, quality="high", timeout=90.0
+                    res = await asyncio.wait_for(
+                        tooken_client.images.generate(
+                            model=mdl, prompt=en, size=size_str, quality="high", timeout=90.0
+                        ),
+                        timeout=95.0,
                     )
-                except Exception:
-                    res = await tooken_client.images.generate(
-                        model=mdl, prompt=en, size="1024x1024", timeout=90.0
+                except Exception as first_exc:
+                    if not _is_size_or_quality_param_error(first_exc):
+                        raise
+                    res = await asyncio.wait_for(
+                        tooken_client.images.generate(
+                            model=mdl, prompt=en, size="1024x1024", timeout=90.0
+                        ),
+                        timeout=95.0,
                     )
                 return await _extract_openai_img(res), en, f"Tooken ({mdl})"
             except Exception as e:
@@ -207,7 +274,12 @@ async def generate_image(user_prompt: str) -> tuple[bytes, str, str]:
     # ۴. پشتیبان نهایی: BlazeAPI
     if blaze_client:
         try:
-            res = await blaze_client.images.generate(model=BLAZE_IMAGE_MODEL, prompt=en, size="1024x1024")
+            res = await asyncio.wait_for(
+                blaze_client.images.generate(
+                    model=BLAZE_IMAGE_MODEL, prompt=en, size="1024x1024", timeout=90.0
+                ),
+                timeout=95.0,
+            )
             return await _extract_openai_img(res), en, "BlazeAPI"
         except Exception as e:
             errs.append(f"Blaze: {str(e)[:80]}")
@@ -215,21 +287,37 @@ async def generate_image(user_prompt: str) -> tuple[bytes, str, str]:
     raise RuntimeError(f"Image gen failed ({' | '.join(errs)[:170]})")
 
 
+async def _try_tooken_edit(en: str, png0: bytes, errs: list[str]) -> tuple[bytes, str, str] | None:
+    if not (tooken_client and TOOKEN_IMAGE_MODEL):
+        return None
+    try:
+        buf = io.BytesIO(png0)
+        buf.name = "image.png"
+        res = await asyncio.wait_for(
+            tooken_client.images.edit(
+                model=TOOKEN_IMAGE_MODEL, image=buf, prompt=en, timeout=90.0
+            ),
+            timeout=95.0,
+        )
+        return await _extract_openai_img(res), en, f"Tooken ({TOOKEN_IMAGE_MODEL})"
+    except Exception as e:
+        errs.append(f"Tooken: {str(e)[:80]}")
+        return None
+
+
 async def edit_image(user_prompt: str, source_images: list[bytes]) -> tuple[bytes, str, str]:
     if not source_images:
         raise ValueError("No image provided")
     en = await enhance_prompt_to_english(user_prompt, is_edit=True)
     pngs = [await asyncio.to_thread(_to_png, b) for b in source_images[:4]]
+    is_multi_image = len(pngs) > 1
     errs: list[str] = []
 
-    if tooken_client and TOOKEN_IMAGE_MODEL:
-        try:
-            buf = io.BytesIO(pngs[0])
-            buf.name = "image.png"
-            res = await tooken_client.images.edit(model=TOOKEN_IMAGE_MODEL, image=buf, prompt=en, timeout=90.0)
-            return await _extract_openai_img(res), en, f"Tooken ({TOOKEN_IMAGE_MODEL})"
-        except Exception as e:
-            errs.append(f"Tooken: {str(e)[:80]}")
+    # در ویرایش تک‌تصویری، Tooken در اولویت اول است؛ در ترکیب چند تصویر ابتدا موتورهای چندتصویری (Gemini/FLUX.2) اجرا می‌شوند
+    if not is_multi_image:
+        hit = await _try_tooken_edit(en, pngs[0], errs)
+        if hit:
+            return hit
 
     if _genai and GEMINI_IMAGE_MODEL:
         try:
@@ -254,11 +342,21 @@ async def edit_image(user_prompt: str, source_images: list[bytes]) -> tuple[byte
         except Exception as e:
             errs.append(f"CF: {str(e)[:80]}")
 
+    if is_multi_image:
+        hit = await _try_tooken_edit(en, pngs[0], errs)
+        if hit:
+            return hit
+
     if blaze_client:
         try:
             buf = io.BytesIO(pngs[0])
             buf.name = "image.png"
-            res = await blaze_client.images.edit(model=BLAZE_IMAGE_MODEL, image=buf, prompt=en)
+            res = await asyncio.wait_for(
+                blaze_client.images.edit(
+                    model=BLAZE_IMAGE_MODEL, image=buf, prompt=en, timeout=90.0
+                ),
+                timeout=95.0,
+            )
             return await _extract_openai_img(res), en, "BlazeAPI"
         except Exception as e:
             errs.append(f"Blaze: {str(e)[:80]}")
