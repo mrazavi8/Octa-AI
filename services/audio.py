@@ -23,6 +23,7 @@ from config import (
 logger = logging.getLogger(__name__)
 _genai = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 _fish_http: httpx.AsyncClient | None = None
+_fish_http_loop_id: int | None = None
 
 FISH_TTS_URL = "https://api.fish.audio/v1/tts"
 
@@ -43,13 +44,26 @@ class _FishAudioError(RuntimeError):
 
 
 def _get_fish_http() -> httpx.AsyncClient:
-    global _fish_http
-    if _fish_http is None or _fish_http.is_closed:
+    global _fish_http, _fish_http_loop_id
+    loop_id = id(asyncio.get_running_loop())
+    if _fish_http is None or _fish_http.is_closed or _fish_http_loop_id != loop_id:
         _fish_http = httpx.AsyncClient(
             timeout=httpx.Timeout(60.0, connect=10.0),
             limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
         )
+        _fish_http_loop_id = loop_id
     return _fish_http
+
+
+async def close_audio_http() -> None:
+    global _fish_http, _fish_http_loop_id
+    if _fish_http and not _fish_http.is_closed:
+        try:
+            await _fish_http.aclose()
+        except Exception:
+            pass
+    _fish_http = None
+    _fish_http_loop_id = None
 
 
 def _get_ordered_fish_keys() -> list[tuple[int, str]]:
