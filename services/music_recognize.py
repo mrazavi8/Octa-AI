@@ -47,8 +47,11 @@ COBALT_API_URL = clean_env("COBALT_API_URL")
 MAX_SOCIAL_MEDIA_BYTES = 30 * 1024 * 1024  # سقف ۳۰ مگابایت برای حفظ رم Railway و سرعت آپلود تلگرام
 
 _redis_http: httpx.AsyncClient | None = None
+_redis_http_loop_id: int | None = None
 _acr_http: httpx.AsyncClient | None = None
+_acr_http_loop_id: int | None = None
 _social_http: httpx.AsyncClient | None = None
+_social_http_loop_id: int | None = None
 _bg_music_detect_enabled: bool = True
 _settings_loaded: bool = False
 _last_recognize_error: str = ""
@@ -145,29 +148,51 @@ _BAD_PREVIEW_IMAGE_HINTS = (
 
 
 def _get_redis_http() -> httpx.AsyncClient:
-    global _redis_http
-    if _redis_http is None or _redis_http.is_closed:
+    global _redis_http, _redis_http_loop_id
+    loop_id = id(asyncio.get_running_loop())
+    if _redis_http is None or _redis_http.is_closed or _redis_http_loop_id != loop_id:
         _redis_http = httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=4.0))
+        _redis_http_loop_id = loop_id
     return _redis_http
 
 
 def _get_acr_http() -> httpx.AsyncClient:
-    global _acr_http
-    if _acr_http is None or _acr_http.is_closed:
+    global _acr_http, _acr_http_loop_id
+    loop_id = id(asyncio.get_running_loop())
+    if _acr_http is None or _acr_http.is_closed or _acr_http_loop_id != loop_id:
         _acr_http = httpx.AsyncClient(timeout=httpx.Timeout(12.0, connect=5.0))
+        _acr_http_loop_id = loop_id
     return _acr_http
 
 
 def _get_social_http() -> httpx.AsyncClient:
-    global _social_http
-    if _social_http is None or _social_http.is_closed:
+    global _social_http, _social_http_loop_id
+    loop_id = id(asyncio.get_running_loop())
+    if _social_http is None or _social_http.is_closed or _social_http_loop_id != loop_id:
         _social_http = httpx.AsyncClient(
             timeout=httpx.Timeout(25.0, connect=8.0),
             follow_redirects=True,
             headers=_BROWSER_HEADERS,
             limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
         )
+        _social_http_loop_id = loop_id
     return _social_http
+
+
+async def close_music_recognize_http() -> None:
+    global _redis_http, _redis_http_loop_id, _acr_http, _acr_http_loop_id, _social_http, _social_http_loop_id
+    for cli in (_redis_http, _acr_http, _social_http):
+        if cli and not cli.is_closed:
+            try:
+                await cli.aclose()
+            except Exception:
+                pass
+    _redis_http = None
+    _redis_http_loop_id = None
+    _acr_http = None
+    _acr_http_loop_id = None
+    _social_http = None
+    _social_http_loop_id = None
 
 
 async def _redis_cmd(*args: str) -> tuple[bool, object]:
