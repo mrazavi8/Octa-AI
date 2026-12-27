@@ -1418,6 +1418,100 @@ async def _deliver_found_music(
                     ),
                     retries=3,
                 )
+async def _deliver_found_music(
+    bot,
+    chat_id: int,
+    user_id: int,
+    reply_to_id: int | None,
+    req: dict,
+    is_private: bool,
+    status_message: Message | None = None,
+) -> dict:
+    global last_success_info
+    stop_event = asyncio.Event()
+    draft_stop_event = asyncio.Event()
+    indicator_task = asyncio.create_task(
+        _live_action_indicator(
+            bot,
+            chat_id,
+            stop_event,
+            draft_stop_event,
+            is_private=is_private,
+            chat_action=ChatAction.UPLOAD_DOCUMENT,
+            draft_label="🎧 در حال جستجو و آماده‌سازی موزیک",
+        )
+    )
+    try:
+        res = await find_and_prepare_music(req)
+        title_en = res["title_en"]
+        title_disp = res.get("title_display") or title_en
+        artist_disp = res.get("artist_display") or ""
+        header_line = f"{title_disp} — {artist_disp}" if artist_disp else title_disp
+        caption = f"🎵 <b>{html.escape(header_line)}</b>\n🤖 {BOT_USERNAME}"
+
+        safe_fname = re.sub(r"[^\w\s\-.()]+", "", title_en).strip() or "Music"
+        safe_artist = re.sub(r"[^\w\s\-.()]+", "", res.get("artist_en") or "").strip()
+        filename = f"{safe_artist} - {safe_fname}.mp3" if safe_artist else f"{safe_fname}.mp3"
+
+        draft_stop_event.set()
+        delivered_from_archive = False
+
+        # ۱) ارسال آنی از کانال آرشیو دائمی مشترک (۰ بایت مصرف Railway)
+        arch_ch = int(res.get("archive_channel_id") or 0)
+        arch_mid = int(res.get("archive_message_id") or 0)
+        if arch_ch and arch_mid:
+            try:
+                await _tg_retry(
+                    lambda: bot.copy_message(
+                        chat_id=chat_id,
+                        from_chat_id=arch_ch,
+                        message_id=arch_mid,
+                        caption=caption,
+                        parse_mode=ParseMode.HTML,
+                        reply_to_message_id=reply_to_id,
+                    ),
+                    retries=2,
+                )
+                delivered_from_archive = True
+            except TelegramError as exc:
+                logger.warning("Archive copy_message failed (%s); falling back to fresh download", exc)
+                res = await find_and_prepare_music({**req, "_skip_archive": True})
+                title_en = res["title_en"]
+                title_disp = res.get("title_display") or title_en
+                artist_disp = res.get("artist_display") or ""
+                header_line = f"{title_disp} — {artist_disp}" if artist_disp else title_disp
+                caption = f"🎵 <b>{html.escape(header_line)}</b>\n🤖 {BOT_USERNAME}"
+                safe_fname = re.sub(r"[^\w\s\-.()]+", "", title_en).strip() or "Music"
+                safe_artist = re.sub(r"[^\w\s\-.()]+", "", res.get("artist_en") or "").strip()
+                filename = f"{safe_artist} - {safe_fname}.mp3" if safe_artist else f"{safe_fname}.mp3"
+                new_arch_ch = int(res.get("archive_channel_id") or 0)
+                new_arch_mid = int(res.get("archive_message_id") or 0)
+                if new_arch_ch and new_arch_mid:
+                    await _tg_retry(
+                        lambda: bot.copy_message(
+                            chat_id=chat_id,
+                            from_chat_id=new_arch_ch,
+                            message_id=new_arch_mid,
+                            caption=caption,
+                            parse_mode=ParseMode.HTML,
+                            reply_to_message_id=reply_to_id,
+                        ),
+                        retries=2,
+                    )
+                    delivered_from_archive = True
+
+        if not delivered_from_archive:
+            if res.get("cached_file_id"):
+                await _tg_retry(
+                    lambda: bot.send_audio(
+                        chat_id=chat_id,
+                        audio=res["cached_file_id"],
+                        caption=caption,
+                        parse_mode=ParseMode.HTML,
+                        reply_to_message_id=reply_to_id,
+                    ),
+                    retries=3,
+                )
             else:
                 sent = await _tg_retry(
                     lambda: bot.send_audio(
@@ -1425,7 +1519,7 @@ async def _deliver_found_music(
                         audio=io.BytesIO(res["mp3_bytes"]),
                         filename=filename,
                         title=title_en,
-                        performer=BOT_USERNAME,
+                        performer=(artist_disp or res.get("artist_en") or BOT_USERNAME)[:120],
                         duration=res.get("duration") or None,
                         thumbnail=io.BytesIO(res["thumb_bytes"]) if res.get("thumb_bytes") else None,
                         caption=caption,
