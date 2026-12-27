@@ -389,7 +389,7 @@ async def save_permanent_archive_entry(
     cover_url: str = "",
     source: str = "organic_main",
 ) -> None:
-    """ثبت دائمی (بدون انقضا) آهنگ در آرشیو مشترک با کلیدهای انگلیسی، فارسی و Shazam."""
+    """ثبت دائمی (بدون انقضا) آهنگ در آرشیو مشترک از طریق استخر ۱۲ نودی Worker."""
     if not channel_id or not message_id:
         return
 
@@ -409,7 +409,6 @@ async def save_permanent_archive_entry(
         "source": source,
         "ts": int(time.time()),
     }
-    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
     keys_to_write: list[str] = []
     if th_en:
@@ -422,7 +421,37 @@ async def save_permanent_archive_entry(
     for k in keys_to_write:
         _put_lru(_archive_mem_cache, k, payload)
 
+    # ۱) ارسال به Worker API تا روی استخر ۱۲ دیتابیسی Upstash ثبت شود
+    if WORKER_URL and WORKER_SECRET:
+        try:
+            resp = await _get_redis_http().post(
+                f"{WORKER_URL}/api/music_archive/save",
+                headers={
+                    "X-Worker-Secret": WORKER_SECRET,
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "channel_id": int(channel_id),
+                    "message_id": int(message_id),
+                    "artist": artist_en or artist_fa,
+                    "title": title_en or title_fa,
+                    "alt_artist": artist_fa,
+                    "alt_title": title_fa,
+                    "shazam_key": clean_shz,
+                    "duration": int(duration or 0),
+                    "cover_url": (cover_url or "").strip(),
+                    "source": source,
+                },
+                timeout=10.0,
+            )
+            if resp.status_code == 200 and (resp.json() or {}).get("ok"):
+                return
+        except Exception as exc:
+            logger.debug("Worker archive save failed; falling back to Core Redis: %s", exc)
+
+    # ۲) Fallback روی Core فقط در صورت در دسترس نبودن Worker
     if keys_to_write:
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         await asyncio.gather(
             *(_redis_cmd("SET", k, encoded) for k in keys_to_write),
             return_exceptions=True,
@@ -1310,6 +1339,7 @@ async def _rewrite_mp3_tags_with_ffmpeg(
     ext: str,
     title_en: str,
     cover_bytes: bytes | None,
+    artist_en: str = "",
 ) -> tuple[bytes, int | None]:
     in_path, cover_path, out_path = "", "", ""
     try:
@@ -1324,13 +1354,14 @@ async def _rewrite_mp3_tags_with_ffmpeg(
                 cover_path = cf.name
 
         is_mp3_input = (ext or "").lower() == ".mp3"
+        clean_artist = (artist_en or BOT_USERNAME).strip()[:120]
         meta_args = [
             "-map_metadata", "-1",
             "-id3v2_version", "3",
             "-metadata", f"title={title_en}",
-            "-metadata", f"artist={BOT_USERNAME}",
+            "-metadata", f"artist={clean_artist}",
             "-metadata", f"album={BOT_USERNAME}",
-            "-metadata", f"album_artist={BOT_USERNAME}",
+            "-metadata", f"album_artist={clean_artist}",
             "-metadata", f"comment={BOT_USERNAME}",
         ]
 
@@ -1392,8 +1423,96 @@ async def _rewrite_mp3_tags_with_ffmpeg(
 
 
 # ==============================================================================
-# ۷. تابع اصلی یکپارچه: آرشیو دائمی دوکلیدی + کش + دانلود چندلایه موازی
+# ۷. تابع اصلی یکپارچه: آرشیو دائمی دوکلیدی + کش + Worker + دانلود چندلایه موازی
 # ==============================================================================
+async def _request_worker_music_download(
+    meta: dict,
+    title_en: str,
+    artist_en: str,
+    title_fa: str,
+    artist_fa: str,
+    shazam_key: str,
+    bypass_cache: bool = False,
+) -> dict | None:
+    """درخواست یکپارچه دانلود و آرشیو موزیک از Octa-Downloader (همراه با بیدار کردن خودکار Serverless)."""
+    if not WORKER_URL or not WORKER_SECRET:
+        return None
+
+    url = f"{WORKER_URL}/api/music_search"
+    headers = {
+        "X-Worker-Secret": WORKER_SECRET,
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "artist": artist_en or artist_fa,
+        "title": title_en or title_fa,
+        "alt_artist": artist_fa,
+        "alt_title": title_fa,
+        "query": f"{artist_fa} {title_fa}".strip() or meta.get("raw_query", ""),
+        "cover_url": meta.get("cover_url") or "",
+        "shazam_key": shazam_key,
+        "bypass_cache": bypass_cache,
+        "bot_tag": "main",
+        "brand_tag": BOT_USERNAME,
+    }
+    client = _get_http()
+
+    for attempt in range(2):
+        try:
+            resp = await client.post(url, headers=headers, json=payload, timeout=110.0)
+            if resp.status_code in (502, 503, 504) and attempt == 0:
+                try:
+                    await client.get(f"{WORKER_URL}/health", timeout=15.0)
+                except Exception:
+                    pass
+                await asyncio.sleep(2.0)
+                continue
+
+            if resp.status_code != 200:
+                logger.warning("Worker /api/music_search HTTP %d", resp.status_code)
+                return None
+
+            data = resp.json()
+            if not isinstance(data, dict) or not data.get("ok"):
+                return None
+
+            arch_ch = int(data.get("archive_channel_id") or 0)
+            arch_mid = int(data.get("archive_message_id") or 0)
+            cached_fid = str(data.get("cached_file_id") or "").strip()
+
+            if (arch_ch and arch_mid) or cached_fid:
+                res_artist = str(data.get("artist") or artist_fa or artist_en).strip()
+                res_title = str(data.get("title") or title_fa or title_en).strip()
+                return {
+                    "archive_channel_id": arch_ch,
+                    "archive_message_id": arch_mid,
+                    "cached_file_id": cached_fid or None,
+                    "shazam_key": str(data.get("shazam_key") or shazam_key),
+                    "title_en": title_en,
+                    "artist_en": artist_en,
+                    "title_fa": title_fa,
+                    "artist_fa": artist_fa,
+                    "title_display": title_fa or res_title or title_en,
+                    "artist_display": artist_fa or res_artist or artist_en,
+                    "duration": int(data.get("duration") or 0) or None,
+                    "engine": f"Octa-Downloader ({data.get('source') or 'worker'})",
+                }
+            return None
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError):
+            if attempt == 0:
+                try:
+                    await client.get(f"{WORKER_URL}/health", timeout=15.0)
+                except Exception:
+                    pass
+                await asyncio.sleep(2.0)
+                continue
+            return None
+        except Exception as exc:
+            logger.warning("Worker /api/music_search failed; falling back locally: %s", exc)
+            return None
+    return None
+
+
 async def find_and_prepare_music(req: dict) -> dict:
     """
     خروجی دیکشنری آماده برای ارسال در تلگرام:
@@ -1453,6 +1572,20 @@ async def find_and_prepare_music(req: dict) -> dict:
             "duration": cached.get("duration"),
             "engine": "Redis File Cache (Instant)",
         }
+
+    # لایه ۰-ج: واگذاری یکپارچه دانلود و آرشیو دائمی به سرور Octa-Downloader (Deno + YT Cookies + 12-Redis Pool)
+    worker_res = await _request_worker_music_download(
+        meta=meta,
+        title_en=title_en,
+        artist_en=artist_en,
+        title_fa=title_fa,
+        artist_fa=artist_fa,
+        shazam_key=shazam_key,
+        bypass_cache=bool(req.get("_skip_archive")),
+    )
+    if worker_res:
+        _last_music_search_error = ""
+        return worker_res
 
     raw_audio: bytes | None = None
     ext = ".mp3"
@@ -1516,7 +1649,9 @@ async def find_and_prepare_music(req: dict) -> dict:
         )
 
     cover_bytes, thumb_bytes = await _download_cover_and_thumbnail(fallback_cover_url)
-    final_mp3, duration = await _rewrite_mp3_tags_with_ffmpeg(raw_audio, ext, title_en, cover_bytes)
+    final_mp3, duration = await _rewrite_mp3_tags_with_ffmpeg(
+        raw_audio, ext, title_en, cover_bytes, artist_en=artist_en
+    )
     _last_music_search_error = ""
 
     return {
