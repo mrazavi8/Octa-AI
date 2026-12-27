@@ -8,6 +8,7 @@ import os
 import re
 import tempfile
 import time
+import uuid
 from html import unescape as html_unescape
 from urllib.parse import urljoin
 
@@ -32,7 +33,7 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-UPSTASH_REDIS_REST_URL = clean_env("UPSTASH_REDIS_REST_URL")
+UPSTASH_REDIS_REST_URL = clean_env("UPSTASH_REDIS_REST_URL").rstrip("/")
 UPSTASH_REDIS_REST_TOKEN = clean_env("UPSTASH_REDIS_REST_TOKEN")
 SETTINGS_REDIS_KEY = "octa:bot_settings"
 
@@ -52,6 +53,8 @@ _acr_http: httpx.AsyncClient | None = None
 _acr_http_loop_id: int | None = None
 _social_http: httpx.AsyncClient | None = None
 _social_http_loop_id: int | None = None
+_settings_lock: asyncio.Lock | None = None
+_settings_lock_loop_id: int | None = None
 _bg_music_detect_enabled: bool = True
 _settings_loaded: bool = False
 _last_recognize_error: str = ""
@@ -62,7 +65,7 @@ _BROWSER_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/131.0.0.0 Safari/537.36"
+        "Chrome/132.0.0.0 Safari/537.36"
     ),
     "Accept-Language": "en-US,en;q=0.9,fa;q=0.8",
 }
@@ -147,6 +150,15 @@ _BAD_PREVIEW_IMAGE_HINTS = (
 )
 
 
+def _get_settings_lock() -> asyncio.Lock:
+    global _settings_lock, _settings_lock_loop_id
+    loop_id = id(asyncio.get_running_loop())
+    if _settings_lock is None or _settings_lock_loop_id != loop_id:
+        _settings_lock = asyncio.Lock()
+        _settings_lock_loop_id = loop_id
+    return _settings_lock
+
+
 def _get_redis_http() -> httpx.AsyncClient:
     global _redis_http, _redis_http_loop_id
     loop_id = id(asyncio.get_running_loop())
@@ -198,16 +210,39 @@ async def close_music_recognize_http() -> None:
 async def _redis_cmd(*args: str) -> tuple[bool, object]:
     if not UPSTASH_REDIS_REST_URL or not UPSTASH_REDIS_REST_TOKEN:
         return False, None
-    try:
-        resp = await _get_redis_http().post(
-            UPSTASH_REDIS_REST_URL,
-            headers={"Authorization": f"Bearer {UPSTASH_REDIS_REST_TOKEN}"},
-            json=list(args),
-        )
-        if resp.status_code == 200:
-            return True, resp.json().get("result")
-    except Exception as exc:
-        logger.warning("MusicRecognize Redis error (%s): %s", args[0], exc)
+    headers = {
+        "Authorization": f"Bearer {UPSTASH_REDIS_REST_TOKEN}",
+        "Content-Type": "application/json",
+    }
+    cmd_name = args[0] if args else "?"
+    for attempt in range(2):
+        try:
+            resp = await _get_redis_http().post(
+                UPSTASH_REDIS_REST_URL,
+                headers=headers,
+                json=list(args),
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict):
+                    if data.get("error"):
+                        logger.warning("MusicRecognize Redis error (%s): %s", cmd_name, str(data["error"])[:140])
+                        return False, None
+                    return True, data.get("result")
+                return False, None
+            if attempt == 0 and resp.status_code >= 500:
+                await asyncio.sleep(0.15)
+                continue
+            return False, None
+        except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError, httpx.TimeoutException) as exc:
+            if attempt == 0:
+                await asyncio.sleep(0.15)
+                continue
+            logger.warning("MusicRecognize Redis transient error (%s): %s", cmd_name, exc)
+            return False, None
+        except Exception as exc:
+            logger.warning("MusicRecognize Redis error (%s): %s", cmd_name, exc)
+            return False, None
     return False, None
 
 
@@ -218,17 +253,20 @@ async def ensure_music_detect_settings_loaded() -> None:
     if not UPSTASH_REDIS_REST_URL or not UPSTASH_REDIS_REST_TOKEN:
         _settings_loaded = True
         return
-    ok, raw = await _redis_cmd("GET", SETTINGS_REDIS_KEY)
-    if not ok:
-        return
-    _settings_loaded = True
-    if isinstance(raw, str) and raw.strip():
-        try:
-            data = json.loads(raw)
-            if isinstance(data, dict) and "bg_music_detect" in data:
-                _bg_music_detect_enabled = bool(data["bg_music_detect"])
-        except Exception:
-            pass
+    async with _get_settings_lock():
+        if _settings_loaded:
+            return
+        ok, raw = await _redis_cmd("GET", SETTINGS_REDIS_KEY)
+        if not ok:
+            return
+        _settings_loaded = True
+        if isinstance(raw, str) and raw.strip():
+            try:
+                data = json.loads(raw)
+                if isinstance(data, dict) and "bg_music_detect" in data:
+                    _bg_music_detect_enabled = bool(data["bg_music_detect"])
+            except Exception:
+                pass
 
 
 def is_bg_music_detect_enabled() -> bool:
@@ -315,13 +353,24 @@ def is_meaningless_transcription(text: str) -> bool:
     return bool(_WHISPER_NOISE_RE.fullmatch(clean))
 
 
+def _decode_json_escaped_str(raw: str) -> str:
+    """دیکد امن رشته‌های دارای \\uXXXX بدون خراب کردن کاراکترهای UTF-8 فارسی."""
+    if not raw:
+        return ""
+    try:
+        return str(json.loads(f'"{raw}"')).strip()
+    except Exception:
+        return html_unescape(raw).strip()
+
+
 # ==============================================================================
-# 1. استخراج برش صوتی تمیز با ffmpeg (ویس، موزیک و ویدیو/ریلز)
+# 1. استخراج برش صوتی تمیز با ffmpeg (همراه با خاموشی قطعی پروسس در تایم‌اوت)
 # ==============================================================================
 async def _extract_recognition_clip(
     raw_bytes: bytes,
     ext: str = ".ogg",
     duration_hint: int = 0,
+    start_sec_override: int | None = None,
 ) -> tuple[bytes, str]:
     in_path, out_path = "", ""
     try:
@@ -331,9 +380,13 @@ async def _extract_recognition_clip(
             in_path = f.name
         out_path = f"{in_path}_clip.mp3"
 
-        start_offsets = [3, 0] if duration_hint >= 18 else [0]
+        if start_sec_override is not None:
+            start_offsets = [max(0, int(start_sec_override))]
+        else:
+            start_offsets = [3, 0] if duration_hint >= 18 else [0]
+
         for ss in start_offsets:
-            cmd = ["ffmpeg", "-y"]
+            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
             if ss > 0:
                 cmd += ["-ss", str(ss)]
             cmd += [
@@ -349,7 +402,19 @@ async def _extract_recognition_clip(
             proc = await asyncio.create_subprocess_exec(
                 *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
             )
-            _, err = await asyncio.wait_for(proc.communicate(), timeout=25.0)
+            try:
+                _, err = await asyncio.wait_for(proc.communicate(), timeout=25.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                try:
+                    proc.terminate()
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                raise
+
             if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 4096:
                 with open(out_path, "rb") as fout:
                     return fout.read(), ".mp3"
@@ -370,11 +435,12 @@ def _build_music_req_from_match(
     raw_artist: str,
     cover_url: str = "",
     engine: str = "Shazam",
+    shazam_key: str = "",
 ) -> dict:
     title_fa = raw_title if _PERSIAN_CHAR_RE.search(raw_title) else ""
     artist_fa = raw_artist if _PERSIAN_CHAR_RE.search(raw_artist) else ""
-    title_en = clean_english_title(raw_title, title_fa)
-    artist_en = clean_english_title(raw_artist, artist_fa)
+    title_en = clean_english_title(raw_title, title_fa) or raw_title.strip()[:85]
+    artist_en = clean_english_title(raw_artist, artist_fa) if raw_artist else ""
     is_persian = bool(_PERSIAN_CHAR_RE.search(raw_title + raw_artist))
     query_fa = f"دانلود آهنگ {raw_title} {raw_artist}".strip() if is_persian else ""
     return {
@@ -387,6 +453,7 @@ def _build_music_req_from_match(
         "artist_fa": artist_fa,
         "query_fa": query_fa,
         "cover_url": cover_url,
+        "shazam_key": str(shazam_key or "").strip(),
         "raw_query": f"{raw_artist} {raw_title}".strip(),
         "recognized_by": engine,
     }
@@ -398,7 +465,7 @@ def _is_generic_audio_label(name: str) -> bool:
 
 
 # ==============================================================================
-# 2. لایه 1: تشخیص با shazamio (رایگان، سریع و دقیق)
+# 2. لایه 1: تشخیص با shazamio (همراه با استخراج shazam_key جهت تطابق با آرشیو دائمی)
 # ==============================================================================
 async def _recognize_via_shazam(clip_bytes: bytes) -> dict | None:
     global _last_recognize_error
@@ -424,14 +491,21 @@ async def _recognize_via_shazam(clip_bytes: bytes) -> dict | None:
 
         title = str(track.get("title") or "").strip()
         artist = str(track.get("subtitle") or "").strip()
+        shazam_key = str(track.get("key") or "").strip()
         if not title:
             return None
 
         images = track.get("images") or {}
         cover_url = str(images.get("coverarthq") or images.get("coverart") or "").strip()
-        logger.info("Shazam matched: %s - %s", artist, title)
+        logger.info("Shazam matched: %s - %s (key=%s)", artist, title, shazam_key or "-")
         _last_recognize_error = ""
-        return _build_music_req_from_match(title, artist, cover_url=cover_url, engine="Shazam")
+        return _build_music_req_from_match(
+            title,
+            artist,
+            cover_url=cover_url,
+            engine="Shazam",
+            shazam_key=shazam_key,
+        )
     except Exception as exc:
         _last_recognize_error = f"Shazam: {type(exc).__name__} - {str(exc)[:120]}"
         logger.warning("Shazam recognize error: %s", exc)
@@ -525,6 +599,19 @@ async def recognize_music_from_media_bytes(
     if match:
         return match
 
+    # در درخواست صریح روی فایل‌های طولانی‌تر از ۲۵ ثانیه، یک برش میانی هم بررسی کن (مقابله با مقدمه/صحبت اول کلیپ)
+    if allow_humming and duration_hint >= 25:
+        mid_ss = min(22, max(12, duration_hint // 2))
+        try:
+            clip_mid, _ = await _extract_recognition_clip(
+                raw_bytes, ext=ext, duration_hint=duration_hint, start_sec_override=mid_ss
+            )
+            match = await _recognize_via_shazam(clip_mid)
+            if match:
+                return match
+        except Exception:
+            pass
+
     if allow_humming:
         match = await _recognize_via_acrcloud(clip_bytes)
         if match:
@@ -534,17 +621,27 @@ async def recognize_music_from_media_bytes(
 
 
 # ==============================================================================
-# 4. دانلود محتوا و تشخیص موزیک از لینک شبکه‌های اجتماعی (5 لایه)
+# 4. دانلود محتوا و تشخیص موزیک از لینک شبکه‌های اجتماعی (5 لایه محلی پشتیبان)
 # ==============================================================================
 def _prepare_cookie_file(b64_data: str, filename: str) -> str | None:
+    """نوشتن اتمیک فایل کوکی برای جلوگیری از تداخل هم‌زمانی."""
     if not b64_data:
         return None
     path = os.path.join("/tmp", filename)
+    if os.path.exists(path) and os.path.getsize(path) > 20:
+        return path
+    tmp_path = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
     try:
-        with open(path, "wb") as f:
+        with open(tmp_path, "wb") as f:
             f.write(base64.b64decode(b64_data))
+        os.replace(tmp_path, path)
         return path
     except Exception as exc:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
         logger.warning("Invalid cookies (%s): %s", filename, exc)
         return None
 
@@ -644,7 +741,8 @@ async def _download_media_stream(
             ctype = (resp.headers.get("content-type") or "").lower()
             if "text/html" in ctype or "application/json" in ctype:
                 return None, f"non-media ({ctype[:25]})"
-            clen = int(resp.headers.get("content-length") or 0)
+            cl_raw = (resp.headers.get("content-length") or "").strip()
+            clen = int(cl_raw) if cl_raw.isdigit() else 0
             if clen > MAX_SOCIAL_MEDIA_BYTES:
                 return None, "too-large"
             buf = bytearray()
@@ -829,7 +927,7 @@ async def _fetch_instagram_embed_media(
     shortcode: str,
     allow_photo: bool = True,
 ) -> tuple[bytes | None, str, str, dict | None, str]:
-    """لایه 3: خواندن صفحه Embed مستقیم اینستاگرام"""
+    """لایه 3: خواندن صفحه Embed مستقیم اینستاگرام (با دیکد ایمن UTF-8 فارسی)"""
     embed_urls = (
         f"https://www.instagram.com/reel/{shortcode}/embed/captioned/",
         f"https://www.instagram.com/p/{shortcode}/embed/captioned/",
@@ -848,13 +946,9 @@ async def _fetch_instagram_embed_media(
             m_title = re.search(r'"(?:song_title|audio_title|music_title|song_name)"\s*:\s*"([^"]+)"', body)
             m_artist = re.search(r'"(?:artist_name|display_artist|music_artist)"\s*:\s*"([^"]+)"', body)
             if m_title:
-                raw_t = bytes(m_title.group(1), "utf-8").decode("unicode_escape", errors="ignore").strip()
-                raw_a = (
-                    bytes(m_artist.group(1), "utf-8").decode("unicode_escape", errors="ignore").strip()
-                    if m_artist
-                    else ""
-                )
-                if not _is_generic_audio_label(raw_t):
+                raw_t = _decode_json_escaped_str(m_title.group(1))
+                raw_a = _decode_json_escaped_str(m_artist.group(1)) if m_artist else ""
+                if raw_t and not _is_generic_audio_label(raw_t):
                     meta_match = _build_music_req_from_match(raw_t, raw_a, engine="Instagram Embed Meta")
 
             video_url = ""
