@@ -75,6 +75,7 @@ SERPER_KEY_POOL: list[str] = _load_serper_keys()
 _serper_rr: int = 0
 _serper_cooldowns: dict[str, float] = {}
 _search_http: httpx.AsyncClient | None = None
+_search_http_loop_id: int | None = None
 
 # حافظه ضدتکرار برای هر کاربر (URL، هش MD5 و dHash تصویری)
 _user_sent_urls: dict[int, deque[str]] = {}
@@ -84,14 +85,27 @@ _user_query_pages: dict[tuple[int, str], tuple[int, float]] = {}
 
 
 def _get_http() -> httpx.AsyncClient:
-    global _search_http
-    if _search_http is None or _search_http.is_closed:
+    global _search_http, _search_http_loop_id
+    loop_id = id(asyncio.get_running_loop())
+    if _search_http is None or _search_http.is_closed or _search_http_loop_id != loop_id:
         _search_http = httpx.AsyncClient(
             timeout=httpx.Timeout(9.0, connect=4.0),
             follow_redirects=True,
             limits=httpx.Limits(max_keepalive_connections=20, max_connections=40),
         )
+        _search_http_loop_id = loop_id
     return _search_http
+
+
+async def close_image_search_http() -> None:
+    global _search_http, _search_http_loop_id
+    if _search_http and not _search_http.is_closed:
+        try:
+            await _search_http.aclose()
+        except Exception:
+            pass
+    _search_http = None
+    _search_http_loop_id = None
 
 
 def get_image_search_status() -> str:
