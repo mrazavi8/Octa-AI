@@ -3,6 +3,7 @@ import datetime
 import json
 import logging
 from collections import OrderedDict, defaultdict, deque
+from typing import Any
 
 import httpx
 
@@ -21,6 +22,7 @@ MAX_MEM_USERS = 10000
 
 # کش پرسرعت LRU در RAM و پشتیبان در صورت اختلال لحظه‌ای Redis
 _mem_users: OrderedDict[int, None] = OrderedDict()
+_synced_users: OrderedDict[int, None] = OrderedDict()
 _mem_daily_usage: dict[tuple[int, str, str], int] = defaultdict(int)
 _mem_histories: OrderedDict[int, deque] = OrderedDict()
 _loaded_histories: set[int] = set()
@@ -78,27 +80,46 @@ def get_user_history_lock(user_id: int) -> asyncio.Lock:
     return lock
 
 
-async def _redis_cmd(*args):
-    """ارسال مستقیم دستور به Upstash Redis REST API بدون نیاز به کتابخانه اضافی"""
+async def _redis_cmd_status(*args) -> tuple[bool, Any]:
+    """ارسال دستور به Upstash Redis REST API با Retry آنی و تفکیک قطعی نبود کلید از خطای شبکه"""
     global _redis_last_ok
     if not is_redis_configured():
-        return None
+        return False, None
     headers = {
         "Authorization": f"Bearer {UPSTASH_TOKEN}",
         "Content-Type": "application/json",
     }
-    try:
-        resp = await _get_redis_http().post(UPSTASH_URL, headers=headers, json=list(args))
-        resp.raise_for_status()
-        data = resp.json()
-        if isinstance(data, dict) and data.get("error"):
-            raise RuntimeError(data["error"])
-        _redis_last_ok = True
-        return data.get("result")
-    except Exception as exc:
-        _redis_last_ok = False
-        logger.warning("Upstash Redis command %s failed: %s", args[0] if args else "?", exc)
-        return None
+    cmd_name = args[0] if args else "?"
+    for attempt in range(2):
+        try:
+            resp = await _get_redis_http().post(UPSTASH_URL, headers=headers, json=list(args))
+            if resp.status_code >= 500 and attempt == 0:
+                await asyncio.sleep(0.15)
+                continue
+            resp.raise_for_status()
+            data = resp.json()
+            if isinstance(data, dict) and data.get("error"):
+                raise RuntimeError(data["error"])
+            _redis_last_ok = True
+            return True, (data.get("result") if isinstance(data, dict) else None)
+        except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError, httpx.TimeoutException) as exc:
+            if attempt == 0:
+                await asyncio.sleep(0.15)
+                continue
+            _redis_last_ok = False
+            logger.warning("Upstash Redis command %s transient failure: %s", cmd_name, exc)
+            return False, None
+        except Exception as exc:
+            _redis_last_ok = False
+            logger.warning("Upstash Redis command %s failed: %s", cmd_name, exc)
+            return False, None
+    _redis_last_ok = False
+    return False, None
+
+
+async def _redis_cmd(*args):
+    _, res = await _redis_cmd_status(*args)
+    return res
 
 
 def get_storage_status() -> str:
@@ -110,29 +131,46 @@ def get_storage_status() -> str:
 
 
 async def register_user(user_id: int) -> None:
-    """ثبت دائمی آیدی کاربر برای ارسال همگانی (فقط یک‌بار در هر نشست بدون تأخیر تکراری)"""
+    """ثبت دائمی آیدی کاربر برای ارسال همگانی (تلاش مجدد خودکار در صورت خطای لحظه‌ای SADD)"""
     if not user_id:
         return
-    if user_id in _mem_users:
-        _mem_users.move_to_end(user_id)
+    if user_id in _synced_users:
+        _synced_users.move_to_end(user_id)
+        if user_id in _mem_users:
+            _mem_users.move_to_end(user_id)
         return
+
     _mem_users[user_id] = None
+    _mem_users.move_to_end(user_id)
     while len(_mem_users) > MAX_MEM_USERS:
         _mem_users.popitem(last=False)
-    await _redis_cmd("SADD", USERS_KEY, str(user_id))
+
+    if not is_redis_configured():
+        _synced_users[user_id] = None
+        while len(_synced_users) > MAX_MEM_USERS:
+            _synced_users.popitem(last=False)
+        return
+
+    ok, _ = await _redis_cmd_status("SADD", USERS_KEY, str(user_id))
+    if ok:
+        _synced_users[user_id] = None
+        _synced_users.move_to_end(user_id)
+        while len(_synced_users) > MAX_MEM_USERS:
+            _synced_users.popitem(last=False)
 
 
 async def remove_user(user_id: int) -> None:
     """حذف کاربری که ربات را بلاک کرده از لیست ارسال همگانی"""
     _mem_users.pop(user_id, None)
-    await _redis_cmd("SREM", USERS_KEY, str(user_id))
+    _synced_users.pop(user_id, None)
+    await _redis_cmd_status("SREM", USERS_KEY, str(user_id))
 
 
 async def get_all_users() -> list[int]:
     """دریافت لیست کامل آیدی کاربران ثبت‌شده"""
     users: set[int] = set(_mem_users.keys())
-    res = await _redis_cmd("SMEMBERS", USERS_KEY)
-    if isinstance(res, list):
+    ok, res = await _redis_cmd_status("SMEMBERS", USERS_KEY)
+    if ok and isinstance(res, list):
         for item in res:
             try:
                 users.add(int(item))
@@ -143,8 +181,8 @@ async def get_all_users() -> list[int]:
 
 async def get_users_count() -> int:
     """شمارش کل کاربران ثبت‌شده"""
-    res = await _redis_cmd("SCARD", USERS_KEY)
-    if isinstance(res, int):
+    ok, res = await _redis_cmd_status("SCARD", USERS_KEY)
+    if ok and isinstance(res, int):
         return max(res, len(_mem_users))
     return len(_mem_users)
 
@@ -157,7 +195,11 @@ def _prune_mem_histories() -> None:
 
 
 async def load_user_history(user_id: int) -> deque:
-    """بارگذاری حافظه گفت‌وگو تا سقف MAX_HISTORY (اولین بار از Redis و سپس از کش LRU در RAM)"""
+    """
+    بارگذاری ایمن حافظه گفت‌وگو تا سقف MAX_HISTORY:
+    - فقط در صورت پاسخ موفق Redis (ok=True) کاربر وارد _loaded_histories می‌شود؛
+      بنابراین خطای لحظه‌ای شبکه هرگز باعث بازنویسی و پاک‌شدن تاریخچه ۷ روزه کاربر نمی‌شود.
+    """
     if user_id in _loaded_histories and user_id in _mem_histories:
         _mem_histories.move_to_end(user_id)
         return _mem_histories[user_id]
@@ -170,10 +212,17 @@ async def load_user_history(user_id: int) -> deque:
         dq: deque = _mem_histories.get(user_id) or deque(maxlen=MAX_HISTORY)
         _mem_histories[user_id] = dq
         _mem_histories.move_to_end(user_id)
-        _loaded_histories.add(user_id)
         _prune_mem_histories()
 
-        raw = await _redis_cmd("GET", f"octa:hist:{user_id}")
+        if not is_redis_configured():
+            _loaded_histories.add(user_id)
+            return dq
+
+        ok, raw = await _redis_cmd_status("GET", f"octa:hist:{user_id}")
+        if not ok:
+            # خطای موقت Redis: تاریخچه محلی موقت را برگردان ولی _loaded_histories را علامت نزن
+            return dq
+
         if isinstance(raw, str) and raw.strip():
             try:
                 items = json.loads(raw)
@@ -188,17 +237,27 @@ async def load_user_history(user_id: int) -> deque:
                             restored.append({"role": item["role"], "content": item["content"]})
                     _mem_histories[user_id] = restored
                     _mem_histories.move_to_end(user_id)
+                    _loaded_histories.add(user_id)
                     return restored
             except Exception as exc:
                 logger.warning("Failed to parse Redis history for %s: %s", user_id, exc)
+                # فایل JSON خراب است اما اتصال سالم بود؛ اجازه ذخیره تاریخچه تازه بده
+                _loaded_histories.add(user_id)
+                return dq
+
+        # کلید تاریخچه واقعاً در Redis وجود نداشت (کاربر جدید یا منقضی‌شده)
+        _loaded_histories.add(user_id)
         return dq
 
 
 async def save_user_history(user_id: int, items: list[dict]) -> None:
-    """ذخیره دائمی و ایمن تاریخچه گفت‌وگو در Upstash Redis بدون تداخل هم‌زمانی"""
+    """ذخیره دائمی و ایمن تاریخچه گفت‌وگو در Upstash Redis (فقط پس از بارگذاری معتبر تاریخچه)"""
     if not user_id or not is_redis_configured():
         return
     async with get_user_history_lock(user_id):
+        if user_id not in _loaded_histories:
+            logger.debug("Skipping Redis history overwrite for %s until initial load succeeds.", user_id)
+            return
         snapshot = list(items)[-MAX_HISTORY:]
         compact = []
         for item in snapshot:
@@ -208,7 +267,7 @@ async def save_user_history(user_id: int, items: list[dict]) -> None:
                 limit = 2500 if role == "user" else 3500
                 compact.append({"role": role, "content": content[:limit]})
         payload = json.dumps(compact, ensure_ascii=False)
-        await _redis_cmd("SET", f"octa:hist:{user_id}", payload, "EX", HISTORY_TTL_SECONDS)
+        await _redis_cmd_status("SET", f"octa:hist:{user_id}", payload, "EX", HISTORY_TTL_SECONDS)
 
 
 async def clear_user_history(user_id: int) -> None:
@@ -220,7 +279,7 @@ async def clear_user_history(user_id: int) -> None:
         _mem_histories.move_to_end(user_id)
         _loaded_histories.add(user_id)
         _prune_mem_histories()
-        await _redis_cmd("DEL", f"octa:hist:{user_id}")
+        await _redis_cmd_status("DEL", f"octa:hist:{user_id}")
 
 
 async def check_and_increment_quota(user_id: int, feature: str, limit: int) -> tuple[bool, int]:
@@ -231,12 +290,12 @@ async def check_and_increment_quota(user_id: int, feature: str, limit: int) -> t
     today = _today_tehran()
     redis_key = f"octa:quota:{feature}:{today}:{user_id}"
 
-    new_val = await _redis_cmd("INCR", redis_key)
-    if isinstance(new_val, int):
+    ok, new_val = await _redis_cmd_status("INCR", redis_key)
+    if ok and isinstance(new_val, int):
         if new_val == 1:
-            await _redis_cmd("EXPIRE", redis_key, 172800)
+            await _redis_cmd_status("EXPIRE", redis_key, 172800)
         if new_val > limit:
-            await _redis_cmd("DECR", redis_key)
+            await _redis_cmd_status("DECR", redis_key)
             return False, 0
         return True, max(0, limit - new_val)
 
@@ -258,10 +317,10 @@ async def refund_quota(user_id: int, feature: str) -> None:
     today = _today_tehran()
     redis_key = f"octa:quota:{feature}:{today}:{user_id}"
 
-    res = await _redis_cmd("DECR", redis_key)
-    if isinstance(res, int):
+    ok, res = await _redis_cmd_status("DECR", redis_key)
+    if ok and isinstance(res, int):
         if res < 0:
-            await _redis_cmd("SET", redis_key, 0, "EX", 172800)
+            await _redis_cmd_status("SET", redis_key, 0, "EX", 172800)
         return
 
     key = (user_id, feature, today)
