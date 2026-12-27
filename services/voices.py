@@ -28,6 +28,8 @@ if _ENV_DEFAULT_GENDER not in ("female", "male"):
 
 _redis_http: httpx.AsyncClient | None = None
 _redis_loop_id: int | None = None
+_load_lock: asyncio.Lock | None = None
+_load_lock_loop_id: int | None = None
 _prefs_cache: OrderedDict[int, dict] = OrderedDict()
 _sample_cache: OrderedDict[str, str] = OrderedDict()
 
@@ -37,6 +39,20 @@ _usage_stats: dict[str, int] = {}
 _global_default_gender: str = _ENV_DEFAULT_GENDER
 _page_size: int = 5
 _catalog_loaded_from_redis: bool = False
+_stats_loaded_from_redis: bool = False
+
+
+def _is_redis_configured() -> bool:
+    return bool(UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN)
+
+
+def _get_load_lock() -> asyncio.Lock:
+    global _load_lock, _load_lock_loop_id
+    loop_id = id(asyncio.get_running_loop())
+    if _load_lock is None or _load_lock_loop_id != loop_id:
+        _load_lock = asyncio.Lock()
+        _load_lock_loop_id = loop_id
+    return _load_lock
 
 
 def extract_fish_model_id(raw: str) -> str:
@@ -439,7 +455,7 @@ def get_user_recent_voices(prefs: dict, exclude_keys: set[str] | None = None, li
 
 
 # ==============================================================================
-# ارتباط با Upstash Redis (با آمار اتمیک HINCRBY و کش LRU در RAM)
+# ارتباط ایمن با Upstash Redis (بررسی خطای JSON + Retry آنی + محافظ ضدبازنویسی)
 # ==============================================================================
 def _get_redis_http() -> httpx.AsyncClient:
     global _redis_http, _redis_loop_id
@@ -465,27 +481,52 @@ async def close_voices_http() -> None:
 
 
 async def _redis_cmd(*args: str) -> tuple[bool, object]:
-    if not UPSTASH_REDIS_REST_URL or not UPSTASH_REDIS_REST_TOKEN:
+    if not _is_redis_configured():
         return False, None
-    try:
-        resp = await _get_redis_http().post(
-            UPSTASH_REDIS_REST_URL,
-            headers={"Authorization": f"Bearer {UPSTASH_REDIS_REST_TOKEN}"},
-            json=list(args),
-        )
-        if resp.status_code == 200:
-            return True, resp.json().get("result")
-        logger.warning("Voice Redis HTTP %d (%s): %s", resp.status_code, args[0], resp.text[:120])
-    except Exception as exc:
-        logger.warning("Voice Redis error (%s): %s", args[0], exc)
+    headers = {
+        "Authorization": f"Bearer {UPSTASH_REDIS_REST_TOKEN}",
+        "Content-Type": "application/json",
+    }
+    cmd_name = args[0] if args else "?"
+    for attempt in range(2):
+        try:
+            resp = await _get_redis_http().post(
+                UPSTASH_REDIS_REST_URL,
+                headers=headers,
+                json=list(args),
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict):
+                    if data.get("error"):
+                        logger.warning("Voice Redis error (%s): %s", cmd_name, str(data["error"])[:140])
+                        return False, None
+                    return True, data.get("result")
+                return False, None
+
+            if attempt == 0 and resp.status_code >= 500:
+                await asyncio.sleep(0.15)
+                continue
+            logger.warning("Voice Redis HTTP %d (%s): %s", resp.status_code, cmd_name, resp.text[:120])
+            return False, None
+        except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError, httpx.TimeoutException) as exc:
+            if attempt == 0:
+                await asyncio.sleep(0.15)
+                continue
+            logger.warning("Voice Redis transient error (%s): %s", cmd_name, exc)
+            return False, None
+        except Exception as exc:
+            logger.warning("Voice Redis error (%s): %s", cmd_name, exc)
+            return False, None
     return False, None
 
 
 async def _persist_usage_stats_hash() -> bool:
     """بازنویسی کامل Hash آمار (فقط هنگام بازیابی بکاپ یا مهاجرت اولیه از کلید قدیمی)"""
-    await _redis_cmd("DEL", STATS_HASH_REDIS_KEY)
     if not _usage_stats:
-        return True
+        ok, _ = await _redis_cmd("DEL", STATS_HASH_REDIS_KEY)
+        return ok
+    await _redis_cmd("DEL", STATS_HASH_REDIS_KEY)
     flat_args: list[str] = ["HSET", STATS_HASH_REDIS_KEY]
     for k, v in _usage_stats.items():
         flat_args.extend([str(k), str(max(0, int(v)))])
@@ -494,64 +535,99 @@ async def _persist_usage_stats_hash() -> bool:
 
 
 async def ensure_voices_loaded() -> None:
-    """بارگذاری هم‌زمان کاتالوگ گوینده‌ها و آمار محبوبیت اتمیک از Upstash Redis"""
-    global _catalog_loaded_from_redis, _usage_stats
-    if _catalog_loaded_from_redis:
+    """
+    بارگذاری ایمن و قفل‌گذاری‌شده کاتالوگ گوینده‌ها و آمار محبوبیت از Upstash Redis:
+    - پرچم _catalog_loaded_from_redis فقط در صورت موفقیت قطعی خواندن کلید کاتالوگ (ok_cat) True می‌شود
+      تا در اختلال‌های لحظه‌ای، کاتالوگ واقعی در Redis هرگز با ۲ صدای پیش‌فرض بازنویسی نشود.
+    """
+    global _catalog_loaded_from_redis, _stats_loaded_from_redis, _usage_stats
+    if _catalog_loaded_from_redis and _stats_loaded_from_redis:
         return
-    if not UPSTASH_REDIS_REST_URL or not UPSTASH_REDIS_REST_TOKEN:
+    if not _is_redis_configured():
         _catalog_loaded_from_redis = True
+        _stats_loaded_from_redis = True
         return
 
-    (ok_cat, raw_cat), (ok_h, raw_hash), (ok_leg, raw_legacy) = await asyncio.gather(
-        _redis_cmd("GET", CATALOG_REDIS_KEY),
-        _redis_cmd("HGETALL", STATS_HASH_REDIS_KEY),
-        _redis_cmd("GET", LEGACY_STATS_REDIS_KEY),
-    )
-    if not ok_cat and not ok_h and not ok_leg:
-        return
+    async with _get_load_lock():
+        if _catalog_loaded_from_redis and _stats_loaded_from_redis:
+            return
 
-    _catalog_loaded_from_redis = True
-    if ok_cat and isinstance(raw_cat, str) and raw_cat.strip():
-        try:
-            data = json.loads(raw_cat)
-            if isinstance(data, dict) and isinstance(data.get("voices"), list) and data["voices"]:
-                _set_catalog_memory(
-                    data["voices"],
-                    data.get("default_gender"),
-                    data.get("page_size"),
-                )
-                logger.info("کاتالوگ گوینده‌ها از Redis بارگذاری شد (%d گوینده).", len(_catalog))
-        except Exception as exc:
-            logger.warning("خطا در پردازش کاتالوگ Redis: %s", exc)
+        if not _catalog_loaded_from_redis and not _stats_loaded_from_redis:
+            (ok_cat, raw_cat), (ok_h, raw_hash), (ok_leg, raw_legacy) = await asyncio.gather(
+                _redis_cmd("GET", CATALOG_REDIS_KEY),
+                _redis_cmd("HGETALL", STATS_HASH_REDIS_KEY),
+                _redis_cmd("GET", LEGACY_STATS_REDIS_KEY),
+            )
+        elif not _catalog_loaded_from_redis:
+            ok_cat, raw_cat = await _redis_cmd("GET", CATALOG_REDIS_KEY)
+            ok_h, raw_hash, ok_leg, raw_legacy = False, None, False, None
+        else:
+            ok_cat, raw_cat = False, None
+            (ok_h, raw_hash), (ok_leg, raw_legacy) = await asyncio.gather(
+                _redis_cmd("HGETALL", STATS_HASH_REDIS_KEY),
+                _redis_cmd("GET", LEGACY_STATS_REDIS_KEY),
+            )
 
-    parsed_hash: dict[str, int] = {}
-    if ok_h and isinstance(raw_hash, list) and len(raw_hash) >= 2:
-        for i in range(0, len(raw_hash) - 1, 2):
-            try:
-                parsed_hash[str(raw_hash[i])] = max(0, int(raw_hash[i + 1]))
-            except (TypeError, ValueError):
-                pass
+        if ok_cat:
+            if isinstance(raw_cat, str) and raw_cat.strip():
+                try:
+                    data = json.loads(raw_cat)
+                    if isinstance(data, dict) and isinstance(data.get("voices"), list) and data["voices"]:
+                        _set_catalog_memory(
+                            data["voices"],
+                            data.get("default_gender"),
+                            data.get("page_size"),
+                        )
+                        logger.info("کاتالوگ گوینده‌ها از Redis بارگذاری شد (%d گوینده).", len(_catalog))
+                    _catalog_loaded_from_redis = True
+                except Exception as exc:
+                    logger.warning("خطا در پردازش کاتالوگ Redis (از بازنویسی جلوگیری می‌شود): %s", exc)
+            else:
+                # کلید کاتالوگ واقعاً در Redis وجود ندارد (نصب تازه)
+                _catalog_loaded_from_redis = True
 
-    if parsed_hash:
-        _usage_stats = parsed_hash
-    elif ok_leg and isinstance(raw_legacy, str) and raw_legacy.strip():
-        try:
-            parsed_stats = json.loads(raw_legacy)
-            if isinstance(parsed_stats, dict) and parsed_stats:
-                _usage_stats = {str(k): max(0, int(v)) for k, v in parsed_stats.items()}
-                # مهاجرت یک‌باره و بدون افت داده به Hash اتمیک
-                await _persist_usage_stats_hash()
-        except Exception as exc:
-            logger.warning("خطا در پردازش آمار قدیمی گوینده‌ها: %s", exc)
+        if not _stats_loaded_from_redis and (ok_h or ok_leg):
+            parsed_hash: dict[str, int] = {}
+            if ok_h and isinstance(raw_hash, list) and len(raw_hash) >= 2:
+                for i in range(0, len(raw_hash) - 1, 2):
+                    try:
+                        parsed_hash[str(raw_hash[i])] = max(0, int(raw_hash[i + 1]))
+                    except (TypeError, ValueError):
+                        pass
+
+            if parsed_hash:
+                _usage_stats = parsed_hash
+                _stats_loaded_from_redis = True
+            elif ok_leg and isinstance(raw_legacy, str) and raw_legacy.strip():
+                try:
+                    parsed_stats = json.loads(raw_legacy)
+                    if isinstance(parsed_stats, dict) and parsed_stats:
+                        _usage_stats = {str(k): max(0, int(v)) for k, v in parsed_stats.items()}
+                        await _persist_usage_stats_hash()
+                    _stats_loaded_from_redis = True
+                except Exception as exc:
+                    logger.warning("خطا در پردازش آمار قدیمی گوینده‌ها: %s", exc)
+            elif ok_h and ok_leg:
+                _stats_loaded_from_redis = True
 
 
-async def persist_catalog() -> bool:
+async def persist_catalog(force: bool = False) -> bool:
+    """ذخیره کاتالوگ در Redis با محافظ قطعی در برابر بازنویسی کورکورانه پس از خطای خواندن اولیه."""
+    global _catalog_loaded_from_redis
+    if _is_redis_configured() and not _catalog_loaded_from_redis and not force:
+        logger.error(
+            "محافظ ایمنی فعال شد: از ذخیره کاتالوگ جلوگیری شد چون بارگذاری اولیه از Redis هنوز موفق نشده است."
+        )
+        return False
+
     payload = {
         "voices": _catalog,
         "default_gender": _global_default_gender,
         "page_size": _page_size,
     }
     ok, _ = await _redis_cmd("SET", CATALOG_REDIS_KEY, json.dumps(payload, ensure_ascii=False))
+    if ok and force:
+        _catalog_loaded_from_redis = True
     return ok
 
 
@@ -821,7 +897,7 @@ async def export_catalog_backup_bytes() -> bytes:
 
 
 async def restore_catalog_from_backup_bytes(raw_bytes: bytes) -> tuple[bool, str]:
-    global _usage_stats
+    global _usage_stats, _stats_loaded_from_redis
     try:
         data = json.loads(raw_bytes.decode("utf-8"))
     except Exception as exc:
@@ -851,15 +927,16 @@ async def restore_catalog_from_backup_bytes(raw_bytes: bytes) -> tuple[bool, str
     _set_catalog_memory(valid, def_g, ps)
     if isinstance(stats_raw, dict):
         _usage_stats = {str(k): max(0, int(v)) for k, v in stats_raw.items()}
-        await _persist_usage_stats_hash()
+        if await _persist_usage_stats_hash():
+            _stats_loaded_from_redis = True
 
-    saved = await persist_catalog()
+    saved = await persist_catalog(force=True)
     suffix = "" if saved else " (هشدار: خطای Redis)"
     return True, f"بکاپ با موفقیت بازیابی شد ({len(_catalog)} گوینده).{suffix}"
 
 
 # ==============================================================================
-# تنظیمات صوتی هر کاربر در Redis (با کش LRU در RAM)
+# تنظیمات صوتی هر کاربر در Redis (با محافظ ضدبازنویسی هنگام خطای لحظه‌ای Redis)
 # ==============================================================================
 def _put_prefs_cache(user_id: int, prefs: dict) -> None:
     _prefs_cache[user_id] = prefs
@@ -868,13 +945,23 @@ def _put_prefs_cache(user_id: int, prefs: dict) -> None:
         _prefs_cache.popitem(last=False)
 
 
-async def get_user_voice_prefs(user_id: int) -> dict:
+async def _load_user_voice_prefs_with_status(user_id: int) -> tuple[dict, bool]:
+    """برگرداندن (تنظیمات، آیا با اطمینان از RAM یا Redis خوانده شد)"""
     await ensure_voices_loaded()
     if user_id in _prefs_cache:
         _prefs_cache.move_to_end(user_id)
-        return _normalize_prefs(_prefs_cache[user_id])
+        return _normalize_prefs(_prefs_cache[user_id]), True
 
-    _, raw = await _redis_cmd("GET", f"octa:vprefs:{user_id}")
+    if not _is_redis_configured():
+        prefs = _default_prefs()
+        _put_prefs_cache(user_id, prefs)
+        return dict(prefs), True
+
+    ok, raw = await _redis_cmd("GET", f"octa:vprefs:{user_id}")
+    if not ok:
+        # خطای لحظه‌ای Redis: پیش‌فرض موقت را در کش ذخیره نکن تا انتخاب واقعی کاربر بازنویسی نشود
+        return _default_prefs(), False
+
     prefs = _default_prefs()
     if isinstance(raw, str) and raw.strip():
         try:
@@ -882,14 +969,20 @@ async def get_user_voice_prefs(user_id: int) -> dict:
         except Exception:
             pass
     _put_prefs_cache(user_id, prefs)
-    return dict(prefs)
+    return dict(prefs), True
+
+
+async def get_user_voice_prefs(user_id: int) -> dict:
+    prefs, _ = await _load_user_voice_prefs_with_status(user_id)
+    return prefs
 
 
 async def save_user_voice_prefs(user_id: int, prefs: dict) -> dict:
     await ensure_voices_loaded()
     norm = _normalize_prefs(prefs)
-    _put_prefs_cache(user_id, norm)
-    await _redis_cmd("SET", f"octa:vprefs:{user_id}", json.dumps(norm, ensure_ascii=False))
+    ok, _ = await _redis_cmd("SET", f"octa:vprefs:{user_id}", json.dumps(norm, ensure_ascii=False))
+    if ok or not _is_redis_configured():
+        _put_prefs_cache(user_id, norm)
     return dict(norm)
 
 
@@ -899,7 +992,7 @@ async def set_user_default_voice(user_id: int, voice_key: str) -> tuple[dict, di
     voice = get_voice_by_key(voice_key)
     if not voice or voice.get("hidden"):
         voice = (get_visible_catalog() or _catalog)[0]
-    prefs = await get_user_voice_prefs(user_id)
+    prefs, _ = await _load_user_voice_prefs_with_status(user_id)
     prefs["default_gender"] = voice["gender"]
     if voice["gender"] == "female":
         prefs["female_voice"] = voice["key"]
@@ -914,7 +1007,7 @@ async def set_user_default_voice(user_id: int, voice_key: str) -> tuple[dict, di
 async def set_user_default_gender(user_id: int, gender: str) -> tuple[dict, dict]:
     """تغییر جنسیت پیش‌فرض بدون پاک کردن گوینده انتخابیِ جنسیت مقابل"""
     await ensure_voices_loaded()
-    prefs = await get_user_voice_prefs(user_id)
+    prefs, _ = await _load_user_voice_prefs_with_status(user_id)
     if gender in ("female", "male") and get_visible_voices_by_gender(gender):
         prefs["default_gender"] = gender
     saved = await save_user_voice_prefs(user_id, prefs)
@@ -925,7 +1018,10 @@ async def record_user_recent_voice(user_id: int, voice_key: str) -> None:
     v = _voice_by_key.get(voice_key)
     if not v or v.get("hidden"):
         return
-    prefs = await get_user_voice_prefs(user_id)
+    prefs, reliable = await _load_user_voice_prefs_with_status(user_id)
+    if not reliable:
+        # از بازنویسی تنظیمات واقعی کاربر با مقادیر پیش‌فرض هنگام اختلال Redis جلوگیری کن
+        return
     rec = [k for k in prefs.get("recent_voices", []) if k != voice_key]
     new_rec = [voice_key] + rec[:2]
     if new_rec != prefs.get("recent_voices"):
@@ -954,8 +1050,8 @@ async def get_sample_file_id(voice: dict) -> str | None:
     if ckey in _sample_cache:
         _sample_cache.move_to_end(ckey)
         return _sample_cache[ckey]
-    _, res = await _redis_cmd("GET", ckey)
-    if isinstance(res, str) and res.strip():
+    ok, res = await _redis_cmd("GET", ckey)
+    if ok and isinstance(res, str) and res.strip():
         _put_sample_cache(ckey, res.strip())
         return res.strip()
     return None
