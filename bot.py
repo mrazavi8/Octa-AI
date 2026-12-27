@@ -46,18 +46,25 @@ from config import (
     STREAM_EDIT_INTERVAL,
     SYSTEM_PROMPT,
     TELEGRAM_BOT_TOKEN,
+    clean_env,
     mask_key,
 )
 from services.audio import (
+    close_audio_http,
     generate_persian_voice,
     get_last_tts_error,
     get_tts_pool_status,
     transcribe_voice,
 )
-from services.image_search import get_image_search_status, search_and_download_images
+from services.image_search import (
+    close_image_search_http,
+    get_image_search_status,
+    search_and_download_images,
+)
 from services.media import close_media_http, edit_image, generate_image
 from services.music import generate_music, get_music_pool_status
 from services.music_recognize import (
+    close_music_recognize_http,
     download_social_media_content,
     ensure_music_detect_settings_loaded,
     extract_social_media_url,
@@ -186,8 +193,8 @@ ADMIN_SORT_PAGE_SIZE = 10
 MAX_VIDEO_RECOGNIZE_BYTES = 20 * 1024 * 1024
 MIN_BG_MUSIC_VOICE_SEC = 4
 
-CHAT_PROVIDER_ORDER = os.getenv("CHAT_PROVIDER_ORDER", "tooken,groq,gemini").strip().strip('"').strip("'")
-FAST_CHAT_PROVIDER_ORDER = os.getenv("FAST_CHAT_PROVIDER_ORDER", "groq,gemini,tooken").strip().strip('"').strip("'")
+CHAT_PROVIDER_ORDER = clean_env("CHAT_PROVIDER_ORDER", "tooken,groq,gemini")
+FAST_CHAT_PROVIDER_ORDER = clean_env("FAST_CHAT_PROVIDER_ORDER", "groq,gemini,tooken")
 
 _CASUAL_PHRASES = (
     r"سلام", r"سلوم", r"سلامتی", r"علیکم(?:\s+السلام)?", r"درود",
@@ -399,8 +406,19 @@ async def _post_shutdown(application) -> None:
         close_voices_http(),
         close_social_worker_http(),
         close_music_search_http(),
+        close_audio_http(),
+        close_image_search_http(),
+        close_music_recognize_http(),
         return_exceptions=True,
     )
+
+
+async def _global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    err = context.error
+    if isinstance(err, (NetworkError, TimedOut)):
+        logger.warning("خطای موقت شبکه تلگرام: %s", err)
+        return
+    logger.exception("خطای مدیریت‌نشده در هندلر تلگرام: %s", err)
 
 
 async def send_message_draft(chat_id: int, draft_id: int, text: str) -> bool:
@@ -427,9 +445,14 @@ async def send_message_draft(chat_id: int, draft_id: int, text: str) -> bool:
         return False
 
 
+def _consume_task_exc(task: asyncio.Task) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
 def _fire_and_forget(coro) -> None:
     task = asyncio.create_task(coro)
-    task.add_done_callback(lambda t: t.exception() if not t.cancelled() and t.exception() else None)
+    task.add_done_callback(_consume_task_exc)
 
 
 async def _record_history_turn(
@@ -616,14 +639,17 @@ def get_image_source(msg: Message | None):
 
 
 def get_audio_source(msg: Message | None):
+    """برگرداندن (file_obj, filename, mime_type, too_big)"""
     if not msg:
-        return None, None, None
-    if msg.voice and (msg.voice.file_size or 0) <= MAX_AUDIO_BYTES:
-        return msg.voice, "voice.ogg", msg.voice.mime_type or "audio/ogg"
-    if msg.audio and (msg.audio.file_size or 0) <= MAX_AUDIO_BYTES:
+        return None, None, None, False
+    if msg.voice:
+        too_big = (msg.voice.file_size or 0) > MAX_AUDIO_BYTES
+        return (None if too_big else msg.voice), "voice.ogg", (msg.voice.mime_type or "audio/ogg"), too_big
+    if msg.audio:
+        too_big = (msg.audio.file_size or 0) > MAX_AUDIO_BYTES
         fname = msg.audio.file_name or "audio.mp3"
-        return msg.audio, fname, msg.audio.mime_type or "audio/mpeg"
-    return None, None, None
+        return (None if too_big else msg.audio), fname, (msg.audio.mime_type or "audio/mpeg"), too_big
+    return None, None, None, False
 
 
 def get_video_source(msg: Message | None):
@@ -972,7 +998,7 @@ async def _build_debug_html() -> str:
         all_errs.append(f"Music Recognize: {music_rec_err}")
     errors_text = "\n".join(f"• {e}" for e in all_errs) if all_errs else "خطایی ثبت نشده است."
 
-    return (
+    header_html = (
         f"<b>سرویس‌های چت و ویژن:</b>\n{html.escape(provider_summary)}\n"
         f"• اولویت تخصصی (Pro): <code>{html.escape(CHAT_PROVIDER_ORDER)}</code>\n"
         f"• اولویت احوالپرسی (Fast): <code>{html.escape(FAST_CHAT_PROVIDER_ORDER)}</code>\n\n"
@@ -991,8 +1017,13 @@ async def _build_debug_html() -> str:
         f"• عمق حافظه چت: <b>{MAX_HISTORY}</b> پیام ({MAX_HISTORY // 2} نوبت گفت‌وگو)\n"
         f"• کل کاربران ثبت‌شده: <b>{users_total}</b> نفر\n\n"
         f"<b>آخرین پاسخ موفق:</b>\n{html.escape(last_success_info)}\n\n"
-        f"<b>آخرین خطاها:</b>\n<code>{html.escape(errors_text)}</code>"
+        f"<b>آخرین خطاها:</b>\n<code>"
     )
+    max_err_budget = max(120, 4000 - len(header_html) - 10)
+    err_escaped = html.escape(errors_text)
+    if len(err_escaped) > max_err_budget:
+        err_escaped = err_escaped[:max_err_budget].rsplit("&", 1)[0] + "..."
+    return f"{header_html}{err_escaped}</code>"
 
 
 async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1308,7 +1339,7 @@ async def _archive_found_music_bg(
     req: dict,
 ) -> None:
     """بایگانی ارگانیک موزیک‌های یافت‌شده در @AIOctabot داخل کانال آرشیو مشترک."""
-    raw_ch = (os.getenv("MUSIC_ARCHIVE_CHANNEL_ID") or os.getenv("BRIDGE_CHANNEL_ID") or "").strip()
+    raw_ch = clean_env("MUSIC_ARCHIVE_CHANNEL_ID") or clean_env("BRIDGE_CHANNEL_ID")
     try:
         archive_ch = int(raw_ch) if raw_ch else 0
     except ValueError:
@@ -1386,10 +1417,10 @@ async def _deliver_found_music(
         if arch_ch and arch_mid:
             try:
                 await _tg_retry(
-                    lambda: bot.copy_message(
+                    lambda c=arch_ch, m=arch_mid: bot.copy_message(
                         chat_id=chat_id,
-                        from_chat_id=arch_ch,
-                        message_id=arch_mid,
+                        from_chat_id=c,
+                        message_id=m,
                         caption=caption,
                         parse_mode=ParseMode.HTML,
                         reply_to_message_id=reply_to_id,
@@ -1405,6 +1436,28 @@ async def _deliver_found_music(
                 artist_disp = res.get("artist_display") or ""
                 header_line = f"{title_disp} — {artist_disp}" if artist_disp else title_disp
                 caption = f"🎵 <b>{html.escape(header_line)}</b>\n🤖 {BOT_USERNAME}"
+                safe_fname = re.sub(r"[^\w\s\-.()]+", "", title_en).strip() or "Music"
+                filename = f"{safe_fname} - {BOT_USERNAME}.mp3"
+
+                # اگر Worker نسخه تازه را مجدداً در کانال آرشیو آپلود کرده باشد، با آیدی جدید کپی کن
+                new_arch_ch = int(res.get("archive_channel_id") or 0)
+                new_arch_mid = int(res.get("archive_message_id") or 0)
+                if new_arch_ch and new_arch_mid and (new_arch_ch != arch_ch or new_arch_mid != arch_mid):
+                    try:
+                        await _tg_retry(
+                            lambda c=new_arch_ch, m=new_arch_mid: bot.copy_message(
+                                chat_id=chat_id,
+                                from_chat_id=c,
+                                message_id=m,
+                                caption=caption,
+                                parse_mode=ParseMode.HTML,
+                                reply_to_message_id=reply_to_id,
+                            ),
+                            retries=2,
+                        )
+                        delivered_from_archive = True
+                    except TelegramError as exc2:
+                        logger.warning("Fresh archive copy_message also failed: %s", exc2)
 
         if not delivered_from_archive:
             if res.get("cached_file_id"):
@@ -1418,7 +1471,7 @@ async def _deliver_found_music(
                     ),
                     retries=3,
                 )
-            else:
+            elif res.get("mp3_bytes"):
                 sent = await _tg_retry(
                     lambda: bot.send_audio(
                         chat_id=chat_id,
@@ -1452,6 +1505,8 @@ async def _deliver_found_music(
                     )
                 if sent and sent.message_id:
                     _fire_and_forget(_archive_found_music_bg(bot, chat_id, sent.message_id, res, req))
+            else:
+                raise RuntimeError("فایل صوتی برای ارسال آماده نشد؛ لطفاً چند لحظه بعد دوباره امتحان کن.")
 
         rec_tag = f" via {req['recognized_by']}" if req.get("recognized_by") else ""
         last_success_info = f"Music Search ({res['engine']}{rec_tag} | {title_en})"
@@ -1477,6 +1532,8 @@ async def _attach_bg_music_button(
 ) -> None:
     """حالت کافه: افزودن بی‌صدا و ظریف دکمه «موزیک پس‌زمینه» زیر پاسخ متنی"""
     if not sent_msg:
+        if not bg_task.done():
+            bg_task.cancel()
         return
     try:
         track_req = await asyncio.wait_for(bg_task, timeout=10.0)
@@ -3506,14 +3563,23 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     img_bytes_list = [b for b, _ in img_items]
 
-    audio_obj, audio_fname, audio_mime = get_audio_source(msg)
+    audio_obj, audio_fname, audio_mime, audio_too_big = get_audio_source(msg)
     video_obj, video_ext, video_too_big = get_video_source(msg)
-    rep_audio_obj, rep_audio_fname, rep_audio_mime = get_audio_source(replied)
+    rep_audio_obj, rep_audio_fname, rep_audio_mime, rep_audio_too_big = get_audio_source(replied)
     rep_video_obj, rep_video_ext, rep_video_too_big = get_video_source(replied)
 
     raw_caption_or_text = (msg.text or msg.caption or "").strip()
     current_text = raw_caption_or_text
     is_forwarded = getattr(msg, "forward_origin", None) is not None
+
+    if audio_too_big and not raw_caption_or_text:
+        if is_private:
+            max_mb = MAX_AUDIO_BYTES // (1024 * 1024)
+            await msg.reply_text(
+                f"⚠️ حجم این فایل صوتی بیشتر از سقف مجاز ({max_mb} مگابایت) است؛ لطفاً یک برش کوتاه‌تر بفرست.",
+                reply_to_message_id=msg.message_id,
+            )
+        return
 
     if video_obj and not is_explicit_voice_music_find_request(raw_caption_or_text):
         if is_private:
@@ -3528,6 +3594,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     _fire_and_forget(context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING))
     status_message: Message | None = None
     bg_shazam_task: asyncio.Task | None = None
+    bg_shazam_consumed: bool = False
 
     async def _ensure_status(text: str) -> Message:
         nonlocal status_message
@@ -3540,20 +3607,28 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await _safe_status(status_message, text)
         return status_message
 
+    async def _clear_status() -> None:
+        nonlocal status_message
+        if status_message is not None:
+            await _safe_delete(status_message)
+            status_message = None
+
     async def _run_explicit_media_music_find(
         media_bytes: bytes | None,
         media_ext: str,
         duration_hint: int,
         spoken_text: str,
         history: deque,
+        stt_error_fallback: bool = False,
     ) -> None:
+        nonlocal status_message
         if user_id in active_music_search_users:
             await _ensure_status("⏳ یک موزیک دیگر برای شما در حال جستجو و ارسال است؛ چند لحظه صبر کنید.")
             return
 
-        if is_private and status_message is not None:
-            await _safe_delete(status_message)
-        elif not is_private:
+        if is_private:
+            await _clear_status()
+        else:
             await _ensure_status("🎧 در حال شناسایی و آماده‌سازی موزیک...")
 
         active_music_search_users.add(user_id)
@@ -3592,12 +3667,18 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     pass
 
             if not found_req:
-                await _safe_delete(status_message)
-                await msg.reply_text(
-                    "نتونستم آهنگ این صدا رو با اطمینان تشخیص بدم 🎧\n"
-                    "اگر تیکه‌ای از خود آهنگ در حال پخش رو (حدود 5 تا 10 ثانیه) بفرستی یا چند کلمه از شعرش رو بخونی، خیلی دقیق‌تر پیداش می‌کنم.",
-                    reply_to_message_id=msg.message_id,
-                )
+                await _clear_status()
+                if stt_error_fallback:
+                    await msg.reply_text(
+                        "⚠️ در حال حاضر امکان پردازش و تبدیل گفتار این ویس فراهم نشد؛ لطفاً چند ثانیه بعد دوباره بفرست.",
+                        reply_to_message_id=msg.message_id,
+                    )
+                else:
+                    await msg.reply_text(
+                        "نتونستم آهنگ این صدا رو با اطمینان تشخیص بدم 🎧\n"
+                        "اگر تیکه‌ای از خود آهنگ در حال پخش رو (حدود 5 تا 10 ثانیه) بفرستی یا چند کلمه از شعرش رو بخونی، خیلی دقیق‌تر پیداش می‌کنم.",
+                        reply_to_message_id=msg.message_id,
+                    )
                 return
 
             res = await _deliver_found_music(
@@ -3609,6 +3690,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 is_private=is_private,
                 status_message=status_message,
             )
+            status_message = None
             await _record_history_turn(
                 user_id,
                 history,
@@ -3619,13 +3701,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             active_music_search_users.discard(user_id)
 
     async def _run_social_link_music_find(social_url: str, history: deque) -> None:
+        nonlocal status_message
         if user_id in active_music_search_users:
             await _ensure_status("⏳ یک موزیک دیگر برای شما در حال جستجو و ارسال است؛ چند لحظه صبر کنید.")
             return
 
-        if is_private and status_message is not None:
-            await _safe_delete(status_message)
-        elif not is_private:
+        if is_private:
+            await _clear_status()
+        else:
             await _ensure_status("🎧 در حال بررسی لینک و شناسایی موزیک...")
 
         active_music_search_users.add(user_id)
@@ -3657,7 +3740,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     pass
 
             if not found_req:
-                await _safe_delete(status_message)
+                await _clear_status()
                 if status_code == "access_blocked":
                     err_msg = (
                         "نتونستم ویدیوی این لینک رو مستقیم باز کنم (احتمالاً پیج خصوصی بوده یا محدودیت دسترسی داشته) 🎧\n"
@@ -3680,6 +3763,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 is_private=is_private,
                 status_message=status_message,
             )
+            status_message = None
             await _record_history_turn(
                 user_id,
                 history,
@@ -3696,10 +3780,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await _ensure_status("⏳ یک لینک دیگر برای شما در حال دانلود است؛ چند لحظه صبر کنید.")
             return
 
-        if is_private and status_message is not None:
-            await _safe_delete(status_message)
-            status_message = None
-        elif not is_private:
+        if is_private:
+            await _clear_status()
+        else:
             await _ensure_status("📥 در حال دانلود محتوای لینک...")
 
         active_social_dl_users.add(user_id)
@@ -3730,7 +3813,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     pass
 
             if not content or not content.get("bytes"):
-                await _safe_delete(status_message)
+                await _clear_status()
                 await msg.reply_text(
                     "نتونستم محتوای این لینک رو مستقیم دانلود کنم (ممکنه صفحه خصوصی باشه یا لینک محدودیت دسترسی داشته باشه) 📥\n"
                     "اگر دنبال آهنگش هستی، خود ویدیو یا ۵ تا ۱۰ ثانیه از صداش رو بفرست تا موزیکش رو برات پیدا کنم.",
@@ -3803,7 +3886,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                         retries=3,
                     )
 
-            await _safe_delete(status_message)
+            await _clear_status()
             last_success_info = f"Social Download ({source_name} | {m_type})"
 
             await _record_history_turn(
@@ -3886,7 +3969,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             return
 
         # مسیر 1-ب: درخواست صریح آهنگ روی ویدیو یا ریپلای روی ویدیو/ویس قبلی
-        if explicit_media_find and (video_obj or rep_video_obj or (rep_audio_obj and not audio_obj)):
+        if explicit_media_find and (video_obj or rep_video_obj or ((rep_audio_obj or rep_audio_too_big) and not audio_obj)):
             history = await load_user_history(user_id)
             if video_obj:
                 if video_too_big:
@@ -3909,6 +3992,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 m_bytes = await download_tg_bytes(rep_video_obj)
                 v_dur = int(getattr(rep_video_obj, "duration", 0) or 0)
                 await _run_explicit_media_music_find(m_bytes, rep_video_ext or ".mp4", v_dur, raw_caption_or_text, history)
+                return
+            if rep_audio_too_big:
+                max_mb = MAX_AUDIO_BYTES // (1024 * 1024)
+                await msg.reply_text(
+                    f"⚠️ حجم فایل صوتی ریپلای‌شده بیشتر از {max_mb} مگابایت است؛ لطفاً یک برش کوتاه‌تر بفرست.",
+                    reply_to_message_id=msg.message_id,
+                )
                 return
             if rep_audio_obj:
                 m_bytes = await download_tg_bytes(rep_audio_obj)
@@ -3971,23 +4061,22 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                         duration_hint=audio_dur,
                     )
                 )
+                bg_shazam_task.add_done_callback(_consume_task_exc)
 
             await _ensure_status("🎧 در حال گوش دادن به ویس...")
             transcribed = ""
+            stt_failed = False
             try:
                 transcribed = await transcribe_voice(raw_audio, audio_fname, audio_mime)
             except Exception as stt_exc:
+                stt_failed = True
                 logger.warning("STT failed on audio message: %s", stt_exc)
 
             if is_explicit_voice_music_find_request(transcribed) and social_url:
-                if bg_shazam_task:
-                    bg_shazam_task.cancel()
-                    bg_shazam_task = None
                 history = await load_user_history(user_id)
                 current_text = transcribed
                 if worker_enabled:
-                    await _safe_delete(status_message)
-                    status_message = None
+                    await _clear_status()
                     if user_id in active_music_search_users:
                         await _ensure_status("⏳ یک موزیک دیگر برای شما در حال جستجو و ارسال است؛ چند لحظه صبر کنید.")
                         return
@@ -4012,18 +4101,22 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             if is_explicit_voice_music_find_request(transcribed) or (
                 not raw_caption_or_text and is_meaningless_transcription(transcribed)
             ):
-                if bg_shazam_task:
-                    bg_shazam_task.cancel()
-                    bg_shazam_task = None
                 history = await load_user_history(user_id)
                 current_text = transcribed or raw_caption_or_text
-                await _run_explicit_media_music_find(raw_audio, audio_ext, audio_dur, transcribed, history)
+                await _run_explicit_media_music_find(
+                    raw_audio,
+                    audio_ext,
+                    audio_dur,
+                    transcribed,
+                    history,
+                    stt_error_fallback=stt_failed,
+                )
                 return
 
             current_text = f"{current_text}\n{transcribed}".strip() if current_text else transcribed
 
         if not current_text and not img_bytes_list:
-            await _safe_delete(status_message)
+            await _clear_status()
             return
 
         history = await load_user_history(user_id)
@@ -4043,7 +4136,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await _record_history_turn(user_id, history, current_text, identity_reply)
             last_success_info = "Identity Guard (Instant - 0.01s)"
             sent_msg, has_tts = await safe_edit_or_send(status_message, identity_reply, update, add_tts_button=True)
+            status_message = None
             if bg_shazam_task and sent_msg:
+                bg_shazam_consumed = True
                 _fire_and_forget(_attach_bg_music_button(context.bot, sent_msg, msg.message_id, user_id, bg_shazam_task, has_tts))
             return
 
@@ -4069,9 +4164,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
             music_req = await detect_music_search_request(music_input, list(history))
             if music_req:
-                if bg_shazam_task:
-                    bg_shazam_task.cancel()
-                    bg_shazam_task = None
                 if user_id in active_music_search_users:
                     await _ensure_status("⏳ یک موزیک برای شما در حال جستجو و ارسال است؛ چند لحظه صبر کنید.")
                     return
@@ -4097,7 +4189,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                             lbl = f"🎵 {t_lbl} — {a_lbl}" if a_lbl else f"🎵 {t_lbl}"
                             rows.append([InlineKeyboardButton(lbl[:60], callback_data=f"ms:pick:{tok}")])
                         rows.append([InlineKeyboardButton("❌ بستن", callback_data="ms:close")])
-                        await _safe_delete(status_message)
+                        await _clear_status()
                         await _tg_retry(
                             lambda: msg.reply_text(
                                 "🎧 <b>کدوم آهنگ رو برات بفرستم؟</b>\nیکی از گزینه‌های زیر را انتخاب کن:",
@@ -4108,10 +4200,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                         )
                         return
 
-                if is_private and status_message is not None:
-                    await _safe_delete(status_message)
-                    status_message = None
-                elif not is_private:
+                if is_private:
+                    await _clear_status()
+                else:
                     await _ensure_status("🎧 در حال جستجو و آماده‌سازی موزیک...")
 
                 active_music_search_users.add(user_id)
@@ -4125,6 +4216,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                         is_private=is_private,
                         status_message=status_message,
                     )
+                    status_message = None
                     await _record_history_turn(
                         user_id,
                         history,
@@ -4185,6 +4277,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 lines = [f"• {html.escape(lbl)}" for lbl in unique_labels]
                 album_caption = "🖼 <b>تصاویر درخواستی:</b>\n" + "\n".join(lines) + f"\n\n🤖 {BOT_USERNAME}"
 
+            sent_count = 0
             if len(photos) == 1:
                 await _tg_retry(
                     lambda: msg.reply_photo(
@@ -4197,26 +4290,46 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     ),
                     retries=3,
                 )
+                sent_count = 1
             else:
-                await _tg_retry(
-                    lambda: msg.reply_media_group(
-                        media=[
-                            InputMediaPhoto(
-                                media=io.BytesIO(p["bytes"]),
-                                caption=album_caption[:1024] if idx == 0 else None,
-                                parse_mode=ParseMode.HTML if idx == 0 else None,
+                try:
+                    await _tg_retry(
+                        lambda: msg.reply_media_group(
+                            media=[
+                                InputMediaPhoto(
+                                    media=io.BytesIO(p["bytes"]),
+                                    caption=album_caption[:1024] if idx == 0 else None,
+                                    parse_mode=ParseMode.HTML if idx == 0 else None,
+                                )
+                                for idx, p in enumerate(photos[:10])
+                            ],
+                            reply_to_message_id=msg.message_id,
+                            write_timeout=90,
+                            read_timeout=60,
+                        ),
+                        retries=3,
+                    )
+                    sent_count = len(photos[:10])
+                except BadRequest as mg_exc:
+                    logger.warning("reply_media_group rejected (%s); falling back to single sends", mg_exc)
+                    for idx, p in enumerate(photos[:4]):
+                        try:
+                            await msg.reply_photo(
+                                photo=io.BytesIO(p["bytes"]),
+                                caption=album_caption[:1024] if sent_count == 0 else None,
+                                parse_mode=ParseMode.HTML if sent_count == 0 else None,
+                                reply_to_message_id=msg.message_id if sent_count == 0 else None,
+                                write_timeout=90,
+                                read_timeout=60,
                             )
-                            for idx, p in enumerate(photos[:10])
-                        ],
-                        reply_to_message_id=msg.message_id,
-                        write_timeout=90,
-                        read_timeout=60,
-                    ),
-                    retries=3,
-                )
+                            sent_count += 1
+                        except TelegramError:
+                            continue
+                    if sent_count == 0:
+                        raise
 
-            await _safe_delete(status_message)
-            last_success_info = f"Image Search ({engine} - {len(photos)} عکس)"
+            await _clear_status()
+            last_success_info = f"Image Search ({engine} - {sent_count} عکس)"
 
             await _record_history_turn(
                 user_id,
@@ -4250,7 +4363,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     ),
                     retries=3,
                 )
-                await _safe_delete(status_message)
+                await _clear_status()
             except Exception:
                 await refund_quota(user_id, "image")
                 raise
@@ -4280,7 +4393,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     ),
                     retries=3,
                 )
-                await _safe_delete(status_message)
+                await _clear_status()
             except Exception:
                 await refund_quota(user_id, "image")
                 raise
@@ -4298,10 +4411,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             else:
                 tts_text = payload or replied_text or current_text
 
-            if is_private and status_message is not None:
-                await _safe_delete(status_message)
-                status_message = None
-            elif not is_private:
+            if is_private:
+                await _clear_status()
+            else:
                 await _ensure_status("🎙 در حال ضبط صدا...")
 
             active_tts_users.add(user_id)
@@ -4320,7 +4432,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     is_private=is_private,
                     is_override=is_override,
                 )
-                await _safe_delete(status_message)
+                await _clear_status()
             finally:
                 active_tts_users.discard(user_id)
             return
@@ -4383,7 +4495,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     ),
                     retries=3,
                 )
-                await _safe_delete(status_message)
+                await _clear_status()
             except Exception:
                 await refund_quota(user_id, "music")
                 raise
@@ -4418,9 +4530,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             for raw_b, mime in img_items[:2]
         ]
 
-        if is_private and status_message is not None:
-            await _safe_delete(status_message)
-            status_message = None
+        if is_private:
+            await _clear_status()
 
         draft_id: int | None = None
         first_token_event = asyncio.Event()
@@ -4475,8 +4586,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     pass
 
         sent_msg, has_tts = await safe_edit_or_send(status_message, reply, update, add_tts_button=True)
+        status_message = None
 
         if bg_shazam_task and sent_msg:
+            bg_shazam_consumed = True
             _fire_and_forget(
                 _attach_bg_music_button(
                     context.bot,
@@ -4489,8 +4602,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
 
     except Exception as exc:
-        if bg_shazam_task and not bg_shazam_task.done():
-            bg_shazam_task.cancel()
         logger.exception("خطای پیش‌بینی‌نشده در پردازش پیام: %s", exc)
         safe_err = _format_user_error(
             user_id,
@@ -4498,6 +4609,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             "در انجام این درخواست خطای موقتی رخ داد؛ لطفاً چند ثانیه دیگر دوباره امتحان کنید.",
         )
         await safe_edit_or_send(status_message, safe_err, update)
+    finally:
+        if bg_shazam_task and not bg_shazam_consumed and not bg_shazam_task.done():
+            bg_shazam_task.cancel()
 
 
 def main() -> None:
@@ -4551,6 +4665,7 @@ def main() -> None:
         & ~filters.COMMAND
     )
     app.add_handler(MessageHandler(supported_filters, handle_message))
+    app.add_error_handler(_global_error_handler)
 
     logger.info("ربات چندرسانه‌ای %s با موفقیت اجرا شد.", BRAND_NAME)
     app.run_polling(drop_pending_updates=True)
