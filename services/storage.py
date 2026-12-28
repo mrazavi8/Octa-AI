@@ -327,4 +327,68 @@ async def refund_quota(user_id: int, feature: str) -> None:
     if _mem_daily_usage[key] > 0:
         _mem_daily_usage[key] -= 1
 
+TTS_LATENCY_REDIS_KEY = "octa:tts_latency"
+VALID_TTS_LATENCIES = ("normal", "balanced", "low")
+
+_env_tts_lat = clean_env("FISH_AUDIO_LATENCY", "normal").lower()
+_tts_latency_mode: str = _env_tts_lat if _env_tts_lat in VALID_TTS_LATENCIES else "normal"
+_tts_latency_loaded: bool = False
+_tts_latency_lock: asyncio.Lock | None = None
+_tts_latency_lock_loop_id: int | None = None
+
+
+def _get_tts_latency_lock() -> asyncio.Lock:
+    global _tts_latency_lock, _tts_latency_lock_loop_id
+    loop_id = id(asyncio.get_running_loop())
+    if _tts_latency_lock is None or _tts_latency_lock_loop_id != loop_id:
+        _tts_latency_lock = asyncio.Lock()
+        _tts_latency_lock_loop_id = loop_id
+    return _tts_latency_lock
+
+
+async def ensure_tts_latency_loaded() -> str:
+    """بارگذاری یک‌باره تنظیم latency از Redis پس از استارت ربات"""
+    global _tts_latency_loaded, _tts_latency_mode
+    if _tts_latency_loaded:
+        return _tts_latency_mode
+    if not is_redis_configured():
+        _tts_latency_loaded = True
+        return _tts_latency_mode
+
+    async with _get_tts_latency_lock():
+        if _tts_latency_loaded:
+            return _tts_latency_mode
+        ok, raw = await _redis_cmd_status("GET", TTS_LATENCY_REDIS_KEY)
+        if not ok:
+            return _tts_latency_mode
+        if isinstance(raw, str) and raw.strip().lower() in VALID_TTS_LATENCIES:
+            _tts_latency_mode = raw.strip().lower()
+        _tts_latency_loaded = True
+        return _tts_latency_mode
+
+
+def get_tts_latency() -> str:
+    return _tts_latency_mode
+
+
+def tts_latency_label(mode: str | None = None) -> str:
+    m = (mode or _tts_latency_mode).lower()
+    labels = {
+        "normal": "کیفیت حداکثر (normal)",
+        "balanced": "متعادل و سریع (balanced)",
+        "low": "حداکثر سرعت (low)",
+    }
+    return labels.get(m, m)
+
+
+async def cycle_tts_latency() -> tuple[str, bool]:
+    """جابه‌جایی چرخشی بین normal -> balanced -> low و ذخیره دائمی در Redis"""
+    global _tts_latency_mode, _tts_latency_loaded
+    await ensure_tts_latency_loaded()
+    idx = VALID_TTS_LATENCIES.index(_tts_latency_mode) if _tts_latency_mode in VALID_TTS_LATENCIES else 0
+    _tts_latency_mode = VALID_TTS_LATENCIES[(idx + 1) % len(VALID_TTS_LATENCIES)]
+    _tts_latency_loaded = True
+    ok, _ = await _redis_cmd_status("SET", TTS_LATENCY_REDIS_KEY, _tts_latency_mode)
+    return _tts_latency_mode, ok
+
 # END_OF_STORAGE_FILE
