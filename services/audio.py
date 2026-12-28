@@ -1,9 +1,8 @@
 import asyncio
+import hashlib
 import io
 import logging
-import os
 import re
-import tempfile
 import time
 import httpx
 from google import genai
@@ -17,15 +16,30 @@ from config import (
     GEMINI_API_KEY,
     GEMINI_AUDIO_MODEL,
     GROQ_STT_MODEL,
+    clean_env,
     groq_client,
 )
+from services.storage import ensure_tts_latency_loaded, get_tts_latency
 
 logger = logging.getLogger(__name__)
 _genai = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 _fish_http: httpx.AsyncClient | None = None
 _fish_http_loop_id: int | None = None
 
+try:
+    import h2  # noqa: F401
+    _HTTP2_AVAILABLE = True
+except ImportError:
+    _HTTP2_AVAILABLE = False
+
 FISH_TTS_URL = "https://api.fish.audio/v1/tts"
+FISH_AUDIO_FORMAT = clean_env("FISH_AUDIO_FORMAT", "opus").lower()
+try:
+    FISH_OPUS_BITRATE = int(clean_env("FISH_OPUS_BITRATE", "64000"))
+except ValueError:
+    FISH_OPUS_BITRATE = 64000
+if FISH_OPUS_BITRATE not in (-1000, 24000, 32000, 48000, 64000):
+    FISH_OPUS_BITRATE = 64000
 
 # مدیریت استخر اکانت‌های چرخشی Fish Audio
 FISH_QUOTA_COOLDOWN = 6 * 3600   # ۶ ساعت استراحت برای اتمام اعتبار یا خطای کلید
@@ -34,6 +48,7 @@ FISH_TEMP_COOLDOWN = 120         # ۲ دقیقه استراحت برای خطا�
 _fish_rr: int = 0
 _fish_cooldowns: dict[str, float] = {}
 _last_tts_error: str = ""
+_force_mp3_fallback: bool = False
 
 
 class _FishAudioError(RuntimeError):
@@ -47,9 +62,15 @@ def _get_fish_http() -> httpx.AsyncClient:
     global _fish_http, _fish_http_loop_id
     loop_id = id(asyncio.get_running_loop())
     if _fish_http is None or _fish_http.is_closed or _fish_http_loop_id != loop_id:
-        _fish_http = httpx.AsyncClient(
-            timeout=httpx.Timeout(60.0, connect=10.0),
+        transport = httpx.AsyncHTTPTransport(
+            local_address="0.0.0.0",
+            http2=_HTTP2_AVAILABLE,
+            retries=1,
             limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+        )
+        _fish_http = httpx.AsyncClient(
+            transport=transport,
+            timeout=httpx.Timeout(45.0, connect=5.0),
         )
         _fish_http_loop_id = loop_id
     return _fish_http
@@ -89,9 +110,9 @@ def get_tts_pool_status() -> str:
     now = time.monotonic()
     ready = sum(1 for k in FISH_AUDIO_API_KEYS if _fish_cooldowns.get(k, 0) <= now)
     cooling = len(FISH_AUDIO_API_KEYS) - ready
-    voice_info = "صدای فارسی اختصاصی" if (FISH_VOICE_FEMALE or FISH_VOICE_MALE) else "صدای پیش‌فرض"
+    fmt_lbl = "mp3-fallback" if _force_mp3_fallback else f"{FISH_AUDIO_FORMAT}@{FISH_OPUS_BITRATE}"
     return (
-        f"✅ Fish Audio [{FISH_AUDIO_MODEL} | {voice_info}] "
+        f"✅ Fish Audio [{FISH_AUDIO_MODEL} | {fmt_lbl} | {get_tts_latency()}] "
         f"({ready} اکانت آماده | ⏳ {cooling} در استراحت | کل: {len(FISH_AUDIO_API_KEYS)})"
     )
 
@@ -109,6 +130,23 @@ def _clean_text_for_tts(text: str) -> str:
     cleaned = re.sub(r"[ \t]+", " ", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()[:2000]
+
+
+def _pick_voice_id(gender: str) -> str:
+    if gender == "male":
+        return FISH_VOICE_MALE or FISH_VOICE_FEMALE
+    return FISH_VOICE_FEMALE or FISH_VOICE_MALE
+
+
+def build_tts_cache_key(text: str, gender: str = "female", voice_id: str = "") -> str:
+    """ساخت کلید یکتای کش بر اساس متن تمیزشده + مدل + حالت latency فعال + شناسه گوینده"""
+    clean = _clean_text_for_tts(text)
+    if not clean:
+        return ""
+    norm = re.sub(r"\s+", " ", clean.replace("ي", "ی").replace("ك", "ک")).strip()
+    resolved_vid = (voice_id or "").strip() or _pick_voice_id(gender) or gender
+    seed = f"{FISH_AUDIO_MODEL}|{get_tts_latency()}|{resolved_vid}|{norm}"
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
 
 
 async def transcribe_voice(
@@ -150,57 +188,60 @@ async def transcribe_voice(
     raise RuntimeError("امکان پردازش فایل صوتی در حال حاضر فراهم نشد.")
 
 
-async def _to_telegram_ogg(raw: bytes, ext: str = ".mp3") -> bytes:
-    in_path, out_path = "", ""
+async def _to_telegram_ogg_memory(raw: bytes) -> bytes:
+    """تبدیل سریع درون‌حافظه‌ای (Pipe) بدون نوشتن فایل موقت روی دیسک"""
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error",
+        "-i", "pipe:0",
+        "-c:a", "libopus", "-b:a", "48k",
+        "-vbr", "on", "-application", "voip",
+        "-f", "ogg", "pipe:1",
+    ]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
     try:
-        with tempfile.NamedTemporaryFile(suffix=ext, dir="/tmp", delete=False) as f:
-            f.write(raw)
-            in_path = f.name
-        out_path = f"{in_path}.ogg"
-
-        cmd = [
-            "ffmpeg", "-y", "-i", in_path, "-c:a", "libopus", "-b:a", "48k",
-            "-vbr", "on", "-application", "voip", out_path,
-        ]
-
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
-        )
-        _, err = await asyncio.wait_for(proc.communicate(), timeout=30.0)
-        if proc.returncode != 0:
-            raise RuntimeError(f"ffmpeg error: {err.decode(errors='ignore')[:180]}")
-        with open(out_path, "rb") as f_out:
-            return f_out.read()
-    finally:
-        for p in (in_path, out_path):
-            if p and os.path.exists(p):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
-
-
-def _pick_voice_id(gender: str) -> str:
-    if gender == "male":
-        return FISH_VOICE_MALE or FISH_VOICE_FEMALE
-    return FISH_VOICE_FEMALE or FISH_VOICE_MALE
+        out, err = await asyncio.wait_for(proc.communicate(input=raw), timeout=25.0)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        try:
+            proc.terminate()
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        raise
+    if proc.returncode != 0 or len(out) < 512:
+        raise RuntimeError(f"ffmpeg error: {err.decode(errors='ignore')[:180]}")
+    return out
 
 
 async def _fish_audio_tts(
-    api_key: str, text: str, gender: str, voice_id: str = ""
-) -> bytes:
+    api_key: str, text: str, gender: str, voice_id: str = "", latency_mode: str = "normal"
+) -> tuple[bytes, str]:
+    global _force_mp3_fallback
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
         "model": FISH_AUDIO_MODEL,
     }
+    resolved_voice_id = (voice_id or "").strip() or _pick_voice_id(gender)
+
+    want_opus = (FISH_AUDIO_FORMAT == "opus") and not _force_mp3_fallback
     payload: dict[str, object] = {
         "text": text,
-        "format": "mp3",
-        "mp3_bitrate": 128,
-        "latency": "normal",
+        "format": "opus" if want_opus else "mp3",
+        "latency": latency_mode if latency_mode in ("normal", "balanced", "low") else "normal",
     }
-    resolved_voice_id = (voice_id or "").strip() or _pick_voice_id(gender)
+    if want_opus:
+        payload["opus_bitrate"] = FISH_OPUS_BITRATE
+    else:
+        payload["mp3_bitrate"] = 128
+
     if resolved_voice_id:
         payload["reference_id"] = resolved_voice_id
 
@@ -209,11 +250,30 @@ async def _fish_audio_tts(
         headers=headers,
         json=payload,
     )
+
+    if resp.status_code in (400, 422) and want_opus:
+        logger.warning("Fish Audio rejected opus (%s); switching to mp3 fallback", resp.text[:140])
+        _force_mp3_fallback = True
+        fallback_payload: dict[str, object] = {
+            "text": text,
+            "format": "mp3",
+            "mp3_bitrate": 128,
+            "latency": latency_mode if latency_mode in ("normal", "balanced", "low") else "normal",
+        }
+        if resolved_voice_id:
+            fallback_payload["reference_id"] = resolved_voice_id
+        resp = await _get_fish_http().post(
+            FISH_TTS_URL,
+            headers=headers,
+            json=fallback_payload,
+        )
+        want_opus = False
+
     if resp.status_code != 200:
         raise _FishAudioError(resp.status_code, resp.text[:240])
-    if len(resp.content) < 1024:
+    if len(resp.content) < 512:
         raise _FishAudioError(500, "Empty audio returned from Fish Audio")
-    return resp.content
+    return resp.content, ("opus" if want_opus else "mp3")
 
 
 async def generate_persian_voice(
@@ -228,6 +288,7 @@ async def generate_persian_voice(
         _last_tts_error = "FISH_AUDIO_API_KEYS در Railway تنظیم نشده است."
         raise RuntimeError(_last_tts_error)
 
+    latency_mode = await ensure_tts_latency_loaded()
     ordered_keys = _get_ordered_fish_keys()
     if not ordered_keys:
         _last_tts_error = "تمام اکانت‌های Fish Audio موقتاً در استراحت (Cooldown) هستند."
@@ -236,19 +297,35 @@ async def generate_persian_voice(
     errors: list[str] = []
     for acc_num, api_key in ordered_keys:
         try:
-            mp3 = await _fish_audio_tts(api_key, clean, gender, voice_id=voice_id)
-            ogg = await _to_telegram_ogg(mp3, ext=".mp3")
+            t0 = time.monotonic()
+            raw_audio, fmt_used = await _fish_audio_tts(
+                api_key, clean, gender, voice_id=voice_id, latency_mode=latency_mode
+            )
+            api_s = time.monotonic() - t0
+
+            t1 = time.monotonic()
+            if raw_audio[:4] == b"OggS":
+                ogg = raw_audio
+                conv_tag = "direct-ogg"
+            else:
+                ogg = await _to_telegram_ogg_memory(raw_audio)
+                conv_s = time.monotonic() - t1
+                conv_tag = f"ffmpeg:{conv_s:.2f}s"
+
             _fish_cooldowns.pop(api_key, None)
             _last_tts_error = ""
-            logger.info("TTS موفق با Fish Audio Acc#%d (%s)", acc_num, FISH_AUDIO_MODEL)
-            return ogg, f"Fish Audio #Acc{acc_num} ({FISH_AUDIO_MODEL})"
+            timing = f"{latency_mode} | api:{api_s:.2f}s, {conv_tag}"
+            logger.info(
+                "TTS موفق با Fish Audio Acc#%d (%s | %s | %s)",
+                acc_num, FISH_AUDIO_MODEL, fmt_used, timing,
+            )
+            return ogg, f"Fish #Acc{acc_num} ({FISH_AUDIO_MODEL} | {timing})"
         except _FishAudioError as exc:
             err_msg = f"Acc#{acc_num} -> {str(exc)[:180]}"
             errors.append(err_msg)
             logger.warning("Fish Audio %s", err_msg)
             low_detail = exc.detail.lower()
 
-            # اگر شناسه صدا یا مدل اشتباه باشد، کلیدهای بعدی را بی‌جهت وارد استراحت نکن
             if exc.status_code == 404 or any(
                 w in low_detail for w in ("reference", "model not found", "invalid model")
             ):
