@@ -117,6 +117,10 @@ from services.storage import (
     register_user,
     remove_user,
     save_user_history,
+    cycle_tts_latency,
+    ensure_tts_latency_loaded,
+    get_tts_latency,
+    tts_latency_label,
 )
 from services.voices import (
     add_voice_to_catalog,
