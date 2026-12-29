@@ -327,8 +327,19 @@ async def refund_quota(user_id: int, feature: str) -> None:
     if _mem_daily_usage[key] > 0:
         _mem_daily_usage[key] -= 1
 
+
+# ==============================================================================
+# کش محتوامحور ویس‌های تکراری (RAM + Redis) + محدودیت روزانه پیام راهنما + تنظیم Latency
+# ==============================================================================
+TTS_CACHE_TTL_SECONDS = 30 * 86400  # نگهداری ۳۰ روزه کش ویس‌های تکراری در Redis
+MAX_MEM_TTS_CACHE = 2000
+MAX_MEM_TIP_USERS = 5000
+
 TTS_LATENCY_REDIS_KEY = "octa:tts_latency"
 VALID_TTS_LATENCIES = ("normal", "balanced", "low")
+
+_mem_tts_cache: OrderedDict[str, str] = OrderedDict()
+_mem_voice_tip_date: OrderedDict[int, str] = OrderedDict()
 
 _env_tts_lat = clean_env("FISH_AUDIO_LATENCY", "normal").lower()
 _tts_latency_mode: str = _env_tts_lat if _env_tts_lat in VALID_TTS_LATENCIES else "normal"
@@ -344,6 +355,73 @@ def _get_tts_latency_lock() -> asyncio.Lock:
         _tts_latency_lock = asyncio.Lock()
         _tts_latency_lock_loop_id = loop_id
     return _tts_latency_lock
+
+
+async def get_tts_cache_file_id(cache_key: str) -> str | None:
+    """جستجوی سریع file_id ویس تکراری (ابتدا RAM با تأخیر 0ms و سپس Upstash Redis)"""
+    if not cache_key:
+        return None
+    if cache_key in _mem_tts_cache:
+        _mem_tts_cache.move_to_end(cache_key)
+        return _mem_tts_cache[cache_key]
+
+    ok, raw = await _redis_cmd_status("GET", f"octa:tts_cache:{cache_key}")
+    if ok and isinstance(raw, str) and raw.strip():
+        fid = raw.strip()
+        _mem_tts_cache[cache_key] = fid
+        _mem_tts_cache.move_to_end(cache_key)
+        while len(_mem_tts_cache) > MAX_MEM_TTS_CACHE:
+            _mem_tts_cache.popitem(last=False)
+        return fid
+    return None
+
+
+async def save_tts_cache_file_id(cache_key: str, file_id: str) -> None:
+    """ذخیره file_id ویس در RAM و Redis برای ارسال آنی پیام‌های تکراری"""
+    if not cache_key or not file_id:
+        return
+    _mem_tts_cache[cache_key] = file_id
+    _mem_tts_cache.move_to_end(cache_key)
+    while len(_mem_tts_cache) > MAX_MEM_TTS_CACHE:
+        _mem_tts_cache.popitem(last=False)
+    await _redis_cmd_status("SET", f"octa:tts_cache:{cache_key}", file_id, "EX", TTS_CACHE_TTL_SECONDS)
+
+
+async def delete_tts_cache_file_id(cache_key: str) -> None:
+    """حذف خودکار کش در صورت منقضی شدن file_id سمت تلگرام"""
+    if not cache_key:
+        return
+    _mem_tts_cache.pop(cache_key, None)
+    await _redis_cmd_status("DEL", f"octa:tts_cache:{cache_key}")
+
+
+async def should_show_voice_tip_today(user_id: int) -> bool:
+    """بررسی و ثبت اتمیک نمایش راهنمای تغییر صدا (حداکثر روزی ۱ بار به وقت تهران)"""
+    if not user_id:
+        return False
+    today = _today_tehran()
+    if _mem_voice_tip_date.get(user_id) == today:
+        _mem_voice_tip_date.move_to_end(user_id)
+        return False
+
+    # ثبت اتمیک در Redis (در صورت وجود قبلی، None برمی‌گرداند و راهنما تکرار نمی‌شود)
+    if is_redis_configured():
+        ok, res = await _redis_cmd_status(
+            "SET", f"octa:tts_tip:{today}:{user_id}", "1", "NX", "EX", 90000
+        )
+        if ok:
+            _mem_voice_tip_date[user_id] = today
+            _mem_voice_tip_date.move_to_end(user_id)
+            while len(_mem_voice_tip_date) > MAX_MEM_TIP_USERS:
+                _mem_voice_tip_date.popitem(last=False)
+            return res == "OK"
+
+    # پشتیبان RAM در صورت اختلال لحظه‌ای Redis
+    _mem_voice_tip_date[user_id] = today
+    _mem_voice_tip_date.move_to_end(user_id)
+    while len(_mem_voice_tip_date) > MAX_MEM_TIP_USERS:
+        _mem_voice_tip_date.popitem(last=False)
+    return True
 
 
 async def ensure_tts_latency_loaded() -> str:
