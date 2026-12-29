@@ -50,6 +50,7 @@ from config import (
     mask_key,
 )
 from services.audio import (
+    build_tts_cache_key,
     close_audio_http,
     generate_persian_voice,
     get_last_tts_error,
@@ -108,18 +109,21 @@ from services.storage import (
     check_and_increment_quota,
     clear_user_history,
     close_storage_http,
+    cycle_tts_latency,
+    delete_tts_cache_file_id,
+    ensure_tts_latency_loaded,
     get_all_users,
     get_storage_status,
+    get_tts_cache_file_id,
     get_user_history_lock,
     get_users_count,
     load_user_history,
     refund_quota,
     register_user,
     remove_user,
+    save_tts_cache_file_id,
     save_user_history,
-    cycle_tts_latency,
-    ensure_tts_latency_loaded,
-    get_tts_latency,
+    should_show_voice_tip_today,
     tts_latency_label,
 )
 from services.voices import (
@@ -265,13 +269,11 @@ active_tts_users: set[int] = set()
 music_search_pick_cache: OrderedDict[str, dict] = OrderedDict()
 tts_reply_cache: OrderedDict[tuple[int, int], str] = OrderedDict()
 voice_origin_cache: OrderedDict[tuple[int, int], dict] = OrderedDict()
-tts_audio_file_cache: OrderedDict[tuple[int, int, str, str], str] = OrderedDict()
 user_sample_msg_cache: OrderedDict[int, tuple[int, int]] = OrderedDict()
 
 MAX_PICK_CACHE = 250
 MAX_TTS_REPLY_CACHE = 300
 MAX_VOICE_ORIGIN_CACHE = 350
-MAX_TTS_AUDIO_CACHE = 350
 MAX_SAMPLE_MSG_CACHE = 1000
 
 admin_input_states: dict[int, dict] = {}
@@ -950,7 +952,11 @@ async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def _build_debug_html() -> str:
-    await asyncio.gather(ensure_voices_loaded(), ensure_music_detect_settings_loaded())
+    await asyncio.gather(
+        ensure_voices_loaded(),
+        ensure_music_detect_settings_loaded(),
+        ensure_tts_latency_loaded(),
+    )
     now = time.monotonic()
     lines = []
     for p in _get_ordered_providers(is_fast=False):
@@ -2071,8 +2077,12 @@ async def _send_tts_voice_reply(
     is_override: bool = False,
 ) -> Message:
     global last_success_info
-    cache_key = (chat_id, source_msg_id, voice["key"], voice.get("reference_id", ""))
-    cached_fid = _lru_get(tts_audio_file_cache, cache_key)
+    t_total = time.monotonic()
+    await ensure_tts_latency_loaded()
+    content_key = build_tts_cache_key(
+        text, gender=voice["gender"], voice_id=voice.get("reference_id", "")
+    )
+    cached_fid = await get_tts_cache_file_id(content_key) if content_key else None
 
     role_tag = "پیش‌فرض" if not is_override else (voice.get("style") or gender_label(voice["gender"]))
     caption = (
@@ -2084,19 +2094,30 @@ async def _send_tts_voice_reply(
     _fire_and_forget(record_user_recent_voice(user_id, voice["key"]))
     markup = _build_voice_msg_markup(prefs, voice)
 
+    sent: Message | None = None
     if cached_fid:
-        sent = await _tg_retry(
-            lambda: bot.send_voice(
-                chat_id=chat_id,
-                voice=cached_fid,
-                caption=caption,
-                parse_mode=ParseMode.HTML,
-                reply_markup=markup,
-                reply_to_message_id=reply_to_id,
-            ),
-            retries=3,
-        )
-    else:
+        try:
+            sent = await _tg_retry(
+                lambda: bot.send_voice(
+                    chat_id=chat_id,
+                    voice=cached_fid,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
+                    reply_to_message_id=reply_to_id,
+                ),
+                retries=2,
+            )
+            last_success_info = (
+                f"TTS Cache Hit ({voice['name']} | {time.monotonic() - t_total:.2f}s)"
+            )
+        except BadRequest:
+            # در صورت نامعتبر شدن file_id کش‌شده، خودکار پاک و مجدداً تولید می‌شود
+            if content_key:
+                _fire_and_forget(delete_tts_cache_file_id(content_key))
+            cached_fid = None
+
+    if sent is None:
         stop_event = asyncio.Event()
         draft_stop_event = asyncio.Event()
         indicator_task = asyncio.create_task(
@@ -2106,8 +2127,8 @@ async def _send_tts_voice_reply(
             ogg_bytes, engine = await generate_persian_voice(
                 text, gender=voice["gender"], voice_id=voice.get("reference_id", "")
             )
-            last_success_info = f"TTS ({engine} | {voice['name']})"
             draft_stop_event.set()
+            t_tg = time.monotonic()
             sent = await _tg_retry(
                 lambda: bot.send_voice(
                     chat_id=chat_id,
@@ -2121,8 +2142,10 @@ async def _send_tts_voice_reply(
                 ),
                 retries=3,
             )
-            if sent.voice and sent.voice.file_id:
-                _lru_put(tts_audio_file_cache, cache_key, sent.voice.file_id, MAX_TTS_AUDIO_CACHE)
+            tg_s = time.monotonic() - t_tg
+            last_success_info = f"TTS ({engine} | tg:{tg_s:.2f}s | {voice['name']})"
+            if content_key and sent.voice and sent.voice.file_id:
+                _fire_and_forget(save_tts_cache_file_id(content_key, sent.voice.file_id))
         finally:
             draft_stop_event.set()
             stop_event.set()
@@ -2143,7 +2166,7 @@ async def _send_tts_voice_reply(
         MAX_VOICE_ORIGIN_CACHE,
     )
 
-    if is_override:
+    if is_override and await should_show_voice_tip_today(user_id):
         tip_text = (
             f"💡 این ویس با صدای <b>{html.escape(voice['name'])}</b> ساخته شد.\n"
             "برای تغییر دائمی گوینده پیش‌فرض، دکمه زیر را بزن یا دستور /setvoice را باز کن."
@@ -2465,13 +2488,10 @@ async def voice_action_callback_handler(update: Update, context: ContextTypes.DE
             pass
 
         if action == "use":
-            try:
-                prefs_tmp = await get_user_voice_prefs(user_id)
-                orig_v = get_voice_by_key(origin.get("voice_key", "")) or get_active_voice(prefs_tmp)
-                restored = _build_voice_msg_markup(prefs_tmp, orig_v)
-                await query.message.edit_reply_markup(reply_markup=restored)
-            except TelegramError:
-                pass
+            prefs_tmp = await get_user_voice_prefs(user_id)
+            orig_v = get_voice_by_key(origin.get("voice_key", "")) or get_active_voice(prefs_tmp)
+            restored = _build_voice_msg_markup(prefs_tmp, orig_v)
+            _fire_and_forget(query.message.edit_reply_markup(reply_markup=restored))
 
         active_tts_users.add(user_id)
         try:
@@ -2503,7 +2523,11 @@ async def voice_action_callback_handler(update: Update, context: ContextTypes.DE
 # بخش 2: پنل مدیریتی ربات (/admin)
 # ==============================================================================
 async def _render_admin_home() -> tuple[str, InlineKeyboardMarkup]:
-    await asyncio.gather(ensure_voices_loaded(), ensure_music_detect_settings_loaded())
+    await asyncio.gather(
+        ensure_voices_loaded(),
+        ensure_music_detect_settings_loaded(),
+        ensure_tts_latency_loaded(),
+    )
     users_total = await get_users_count()
     f_all = get_voices_by_gender("female")
     m_all = get_voices_by_gender("male")
@@ -2512,6 +2536,7 @@ async def _render_admin_home() -> tuple[str, InlineKeyboardMarkup]:
     ps = get_voice_page_size()
     bg_on = is_bg_music_detect_enabled()
     bg_txt = "روشن ✅" if bg_on else "خاموش ❌"
+    lat_lbl = tts_latency_label()
 
     text = (
         f"🛡 <b>پنل مدیریت ربات — {html.escape(BRAND_NAME)}</b>\n\n"
@@ -2521,12 +2546,14 @@ async def _render_admin_home() -> tuple[str, InlineKeyboardMarkup]:
         + f"\n• صفحه‌بندی کاربران: <b>{ps}</b> گوینده در صفحه (با جذب صفحه تک‌تایی)\n"
         f"• پیش‌فرض کلی کاربران جدید: <b>{g_def}</b>\n"
         f"• تشخیص موزیک پس‌زمینه ویس‌ها (حالت کافه): <b>{bg_txt}</b>\n"
+        f"• حالت تولید ویس (Latency): <b>{html.escape(lat_lbl)}</b>\n"
         f"• دیتابیس: {html.escape(get_storage_status())}\n\n"
         "بخش مورد نظر را انتخاب کنید:"
     )
     markup = InlineKeyboardMarkup([
         [InlineKeyboardButton("🎙 مدیریت و مرتب‌سازی گوینده‌ها", callback_data="adm:vlist:f")],
         [InlineKeyboardButton(f"🎧 موزیک پس‌زمینه ویس‌ها: {bg_txt}", callback_data="adm:bgmus")],
+        [InlineKeyboardButton(f"⚡ حالت ویس: {lat_lbl}", callback_data="adm:ttslat")],
         [
             InlineKeyboardButton("📢 راهنمای همگانی", callback_data="adm:bcast"),
             InlineKeyboardButton("📊 گزارش سیستم (Debug)", callback_data="adm:debug"),
@@ -2967,6 +2994,20 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         text, markup = await _render_admin_home()
         toast = (
             f"تشخیص موزیک پس‌زمینه ویس‌ها {'روشن ✅' if new_state else 'خاموش ❌'} شد"
+            + ("" if saved else " (خطای Redis)")
+        )
+        try:
+            await query.answer(toast)
+            await query.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        except TelegramError:
+            pass
+        return
+
+    if action == "ttslat":
+        new_mode, saved = await cycle_tts_latency()
+        text, markup = await _render_admin_home()
+        toast = (
+            f"حالت تولید ویس به {tts_latency_label(new_mode)} تغییر یافت ✅"
             + ("" if saved else " (خطای Redis)")
         )
         try:
