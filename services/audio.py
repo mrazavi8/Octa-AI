@@ -20,6 +20,11 @@ from config import (
     GROQ_STT_MODEL,
     groq_client,
 )
+from services.storage import (
+    VALID_TTS_LATENCIES,
+    ensure_tts_latency_loaded,
+    get_tts_latency,
+)
 
 logger = logging.getLogger(__name__)
 _genai = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
@@ -42,6 +47,11 @@ class _FishAudioError(RuntimeError):
         super().__init__(f"HTTP {status_code}: {detail}")
         self.status_code = status_code
         self.detail = detail
+
+
+def _resolve_latency(latency: str | None = None) -> str:
+    mode = (latency if latency is not None else (get_tts_latency() or "normal")).strip().lower()
+    return mode if mode in VALID_TTS_LATENCIES else "normal"
 
 
 def _get_fish_http() -> httpx.AsyncClient:
@@ -90,9 +100,10 @@ def get_tts_pool_status() -> str:
     now = time.monotonic()
     ready = sum(1 for k in FISH_AUDIO_API_KEYS if _fish_cooldowns.get(k, 0) <= now)
     cooling = len(FISH_AUDIO_API_KEYS) - ready
+    lat = _resolve_latency()
     voice_info = "صدای فارسی اختصاصی" if (FISH_VOICE_FEMALE or FISH_VOICE_MALE) else "صدای پیش‌فرض"
     return (
-        f"✅ Fish Audio [{FISH_AUDIO_MODEL} | mp3 | normal | {voice_info}] "
+        f"✅ Fish Audio [{FISH_AUDIO_MODEL} | mp3 | {lat} | {voice_info}] "
         f"({ready} اکانت آماده | ⏳ {cooling} در استراحت | کل: {len(FISH_AUDIO_API_KEYS)})"
     )
 
@@ -118,14 +129,20 @@ def _pick_voice_id(gender: str) -> str:
     return FISH_VOICE_FEMALE or FISH_VOICE_MALE
 
 
-def build_tts_cache_key(text: str, gender: str = "female", voice_id: str = "") -> str:
-    """ساخت کلید یکتای کش بر اساس متن تمیزشده + مدل + فرمت باکیفیت mp3-normal + شناسه گوینده"""
+def build_tts_cache_key(
+    text: str,
+    gender: str = "female",
+    voice_id: str = "",
+    latency: str | None = None,
+) -> str:
+    """ساخت کلید یکتای کش بر اساس متن تمیزشده + مدل + فرمت + latency + شناسه گوینده"""
     clean = _clean_text_for_tts(text)
     if not clean:
         return ""
     norm = re.sub(r"\s+", " ", clean.replace("ي", "ی").replace("ك", "ک")).strip()
     resolved_vid = (voice_id or "").strip() or _pick_voice_id(gender) or gender
-    seed = f"{FISH_AUDIO_MODEL}|mp3-normal|{resolved_vid}|{norm}"
+    lat = _resolve_latency(latency)
+    seed = f"{FISH_AUDIO_MODEL}|mp3-{lat}|{resolved_vid}|{norm}"
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
 
 
@@ -199,8 +216,13 @@ async def _to_telegram_ogg(raw: bytes, ext: str = ".mp3") -> bytes:
 
 
 async def _fish_audio_tts(
-    api_key: str, text: str, gender: str, voice_id: str = ""
+    api_key: str,
+    text: str,
+    gender: str,
+    voice_id: str = "",
+    latency: str | None = None,
 ) -> bytes:
+    lat = _resolve_latency(latency)
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -210,7 +232,7 @@ async def _fish_audio_tts(
         "text": text,
         "format": "mp3",
         "mp3_bitrate": 128,
-        "latency": "normal",
+        "latency": lat,
     }
     resolved_voice_id = (voice_id or "").strip() or _pick_voice_id(gender)
     if resolved_voice_id:
@@ -229,7 +251,10 @@ async def _fish_audio_tts(
 
 
 async def generate_persian_voice(
-    text: str, gender: str = "female", voice_id: str = ""
+    text: str,
+    gender: str = "female",
+    voice_id: str = "",
+    latency: str | None = None,
 ) -> tuple[bytes, str]:
     global _last_tts_error
     clean = _clean_text_for_tts(text)
@@ -245,11 +270,15 @@ async def generate_persian_voice(
         _last_tts_error = "تمام اکانت‌های Fish Audio موقتاً در استراحت (Cooldown) هستند."
         raise RuntimeError(_last_tts_error)
 
+    if latency is None:
+        await ensure_tts_latency_loaded()
+    lat = _resolve_latency(latency)
+
     errors: list[str] = []
     for acc_num, api_key in ordered_keys:
         try:
             t0 = time.monotonic()
-            mp3 = await _fish_audio_tts(api_key, clean, gender, voice_id=voice_id)
+            mp3 = await _fish_audio_tts(api_key, clean, gender, voice_id=voice_id, latency=lat)
             api_s = time.monotonic() - t0
 
             t1 = time.monotonic()
@@ -259,17 +288,23 @@ async def generate_persian_voice(
             _fish_cooldowns.pop(api_key, None)
             _last_tts_error = ""
             timing = f"api:{api_s:.2f}s, ffmpeg:{conv_s:.2f}s"
-            logger.info("TTS موفق با Fish Audio Acc#%d (%s | %s)", acc_num, FISH_AUDIO_MODEL, timing)
-            return ogg, f"Fish Audio #Acc{acc_num} ({FISH_AUDIO_MODEL} | {timing})"
+            logger.info(
+                "TTS موفق با Fish Audio Acc#%d (%s | %s | %s)",
+                acc_num,
+                FISH_AUDIO_MODEL,
+                lat,
+                timing,
+            )
+            return ogg, f"Fish Audio #Acc{acc_num} ({FISH_AUDIO_MODEL} | {lat} | {timing})"
         except _FishAudioError as exc:
             err_msg = f"Acc#{acc_num} -> {str(exc)[:180]}"
             errors.append(err_msg)
             logger.warning("Fish Audio %s", err_msg)
             low_detail = exc.detail.lower()
 
-            # اگر شناسه صدا یا مدل اشتباه باشد، کلیدهای بعدی را بی‌جهت وارد استراحت نکن
+            # اگر شناسه صدا، مدل یا مقدار latency اشتباه باشد، کلیدهای بعدی را بی‌جهت وارد استراحت نکن
             if exc.status_code == 404 or any(
-                w in low_detail for w in ("reference", "model not found", "invalid model")
+                w in low_detail for w in ("reference", "model not found", "invalid model", "latency")
             ):
                 break
 
