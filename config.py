@@ -102,6 +102,8 @@ MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_AUDIO_BYTES = 24 * 1024 * 1024
 DAILY_IMAGE_LIMIT = safe_int("DAILY_IMAGE_LIMIT", 15, min_val=0)
 DAILY_MUSIC_LIMIT = safe_int("DAILY_MUSIC_LIMIT", 3, min_val=0)
+DAILY_GUEST_LIMIT = safe_int("DAILY_GUEST_LIMIT", 20, min_val=0)
+GUEST_MODE_ENABLED = clean_env("GUEST_MODE_ENABLED", "true").lower() in ("1", "true", "yes", "on")
 
 # --- کلیدهای API ---
 TOOKEN_API_KEY = clean_api_key("TOOKEN_API_KEY")
