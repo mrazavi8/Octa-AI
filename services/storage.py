@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 
-from config import ADMIN_USER_ID, MAX_HISTORY, clean_env
+from config import ADMIN_USER_ID, GUEST_MODE_ENABLED, MAX_HISTORY, clean_env
 
 logger = logging.getLogger(__name__)
 
@@ -468,5 +468,57 @@ async def cycle_tts_latency() -> tuple[str, bool]:
     _tts_latency_loaded = True
     ok, _ = await _redis_cmd_status("SET", TTS_LATENCY_REDIS_KEY, _tts_latency_mode)
     return _tts_latency_mode, ok
+
+
+# ==============================================================================
+# تنظیم زنده روشن/خاموش Guest Mode (ذخیره دائمی در Redis)
+# ==============================================================================
+GUEST_MODE_REDIS_KEY = "octa:guest_mode"
+_guest_mode_enabled: bool = GUEST_MODE_ENABLED
+_guest_mode_loaded: bool = False
+_guest_mode_lock: asyncio.Lock | None = None
+_guest_mode_lock_loop_id: int | None = None
+
+
+def _get_guest_mode_lock() -> asyncio.Lock:
+    global _guest_mode_lock, _guest_mode_lock_loop_id
+    loop_id = id(asyncio.get_running_loop())
+    if _guest_mode_lock is None or _guest_mode_lock_loop_id != loop_id:
+        _guest_mode_lock = asyncio.Lock()
+        _guest_mode_lock_loop_id = loop_id
+    return _guest_mode_lock
+
+
+async def ensure_guest_mode_loaded() -> bool:
+    global _guest_mode_loaded, _guest_mode_enabled
+    if _guest_mode_loaded:
+        return _guest_mode_enabled
+    if not is_redis_configured():
+        _guest_mode_loaded = True
+        return _guest_mode_enabled
+
+    async with _get_guest_mode_lock():
+        if _guest_mode_loaded:
+            return _guest_mode_enabled
+        ok, raw = await _redis_cmd_status("GET", GUEST_MODE_REDIS_KEY)
+        if not ok:
+            return _guest_mode_enabled
+        if isinstance(raw, str) and raw.strip() in ("0", "1"):
+            _guest_mode_enabled = raw.strip() == "1"
+        _guest_mode_loaded = True
+        return _guest_mode_enabled
+
+
+def is_guest_mode_enabled() -> bool:
+    return _guest_mode_enabled
+
+
+async def toggle_guest_mode() -> tuple[bool, bool]:
+    global _guest_mode_enabled, _guest_mode_loaded
+    await ensure_guest_mode_loaded()
+    _guest_mode_enabled = not _guest_mode_enabled
+    _guest_mode_loaded = True
+    ok, _ = await _redis_cmd_status("SET", GUEST_MODE_REDIS_KEY, "1" if _guest_mode_enabled else "0")
+    return _guest_mode_enabled, ok
 
 # END_OF_STORAGE_FILE
