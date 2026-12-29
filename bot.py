@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import time
+import uuid
 from collections import OrderedDict, deque
 
 import httpx
@@ -18,7 +19,16 @@ from openai import (
     PermissionDeniedError,
     RateLimitError,
 )
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Message, MessageEntity, Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InlineQueryResultArticle,
+    InputMediaPhoto,
+    InputTextMessageContent,
+    Message,
+    MessageEntity,
+    Update,
+)
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import (
@@ -50,7 +60,6 @@ from config import (
     mask_key,
 )
 from services.audio import (
-    build_tts_cache_key,
     close_audio_http,
     generate_persian_voice,
     get_last_tts_error,
@@ -109,22 +118,15 @@ from services.storage import (
     check_and_increment_quota,
     clear_user_history,
     close_storage_http,
-    cycle_tts_latency,
-    delete_tts_cache_file_id,
-    ensure_tts_latency_loaded,
     get_all_users,
     get_storage_status,
-    get_tts_cache_file_id,
     get_user_history_lock,
     get_users_count,
     load_user_history,
     refund_quota,
     register_user,
     remove_user,
-    save_tts_cache_file_id,
     save_user_history,
-    should_show_voice_tip_today,
-    tts_latency_label,
 )
 from services.voices import (
     add_voice_to_catalog,
@@ -195,6 +197,7 @@ NON_RETRY_STREAM_ERRORS = (
 )
 
 DRAFT_STREAM_INTERVAL = 0.25
+GUEST_STREAM_EDIT_INTERVAL = 1.1
 MODEL_COOLDOWN_SECONDS = 900
 AUTH_COOLDOWN_SECONDS = 3600
 ADMIN_SORT_PAGE_SIZE = 10
@@ -269,11 +272,13 @@ active_tts_users: set[int] = set()
 music_search_pick_cache: OrderedDict[str, dict] = OrderedDict()
 tts_reply_cache: OrderedDict[tuple[int, int], str] = OrderedDict()
 voice_origin_cache: OrderedDict[tuple[int, int], dict] = OrderedDict()
+tts_audio_file_cache: OrderedDict[tuple[int, int, str, str], str] = OrderedDict()
 user_sample_msg_cache: OrderedDict[int, tuple[int, int]] = OrderedDict()
 
 MAX_PICK_CACHE = 250
 MAX_TTS_REPLY_CACHE = 300
 MAX_VOICE_ORIGIN_CACHE = 350
+MAX_TTS_AUDIO_CACHE = 350
 MAX_SAMPLE_MSG_CACHE = 1000
 
 admin_input_states: dict[int, dict] = {}
@@ -702,6 +707,9 @@ async def call_model(
     draft_id: int | None = None,
     first_token_event: asyncio.Event | None = None,
     is_fast: bool = False,
+    inline_message_id: str | None = None,
+    inline_bot=None,
+    inline_reply_markup: InlineKeyboardMarkup | None = None,
 ) -> tuple[str, float]:
     first_tok_timeout, req_timeout = get_model_timeouts(model, has_image, is_fast)
     ttft = 0.0
@@ -758,6 +766,22 @@ async def call_model(
                         safe_preview = _sanitize_model_leak(collected).replace("**", "")
                         await send_message_draft(chat_id, draft_id, safe_preview)
                         last_edit = now
+                elif inline_message_id is not None and inline_bot is not None:
+                    if (
+                        len(collected) >= 16
+                        and (now - last_edit >= GUEST_STREAM_EDIT_INTERVAL or last_edit == 0.0)
+                        and len(collected) < 3750
+                    ):
+                        try:
+                            safe_preview = _sanitize_model_leak(collected).replace("**", "")
+                            await inline_bot.edit_message_text(
+                                inline_message_id=inline_message_id,
+                                text=safe_preview + " ▌",
+                                reply_markup=inline_reply_markup,
+                            )
+                            last_edit = now
+                        except TelegramError:
+                            pass
                 elif status_message is not None:
                     if (
                         len(collected) >= 12
@@ -823,6 +847,10 @@ async def generate_ai_reply(
     draft_id: int | None = None,
     first_token_event: asyncio.Event | None = None,
     is_fast: bool = False,
+    persist_history: bool = True,
+    inline_message_id: str | None = None,
+    inline_bot=None,
+    inline_reply_markup: InlineKeyboardMarkup | None = None,
 ) -> str:
     global last_errors, last_success_info
     img_urls = [u for u in (image_data_urls or []) if u][:2]
@@ -872,15 +900,29 @@ async def generate_ai_reply(
                         draft_id=draft_id,
                         first_token_event=first_token_event,
                         is_fast=use_fast,
+                        inline_message_id=inline_message_id,
+                        inline_bot=inline_bot,
+                        inline_reply_markup=inline_reply_markup,
                     )
                     elapsed = time.monotonic() - start_time
                     model_cooldowns.pop(mkey, None)
 
-                    img_prefix = f"[{len(img_urls)} تصویر پیوست‌شده]\n" if len(img_urls) > 1 else "[تصویر پیوست‌شده]\n"
-                    history_entry = f"{img_prefix}{prompt_text}" if has_image else prompt_text
-                    await _record_history_turn(user_id, history, history_entry, reply)
+                    if persist_history:
+                        img_prefix = (
+                            f"[{len(img_urls)} تصویر پیوست‌شده]\n"
+                            if len(img_urls) > 1
+                            else "[تصویر پیوست‌شده]\n"
+                        )
+                        history_entry = f"{img_prefix}{prompt_text}" if has_image else prompt_text
+                        await _record_history_turn(user_id, history, history_entry, reply)
 
-                    mode_tag = f"Vision×{len(img_urls)}" if len(img_urls) > 1 else ("Vision" if has_image else ("Fast" if use_fast else "Pro"))
+                    mode_tag = (
+                        f"Vision×{len(img_urls)}"
+                        if len(img_urls) > 1
+                        else ("Vision" if has_image else ("Fast" if use_fast else "Pro"))
+                    )
+                    if inline_message_id:
+                        mode_tag = f"Guest-{mode_tag}"
                     last_success_info = (
                         f"{provider['name']} ({model} - {mode_tag}) "
                         f"در {elapsed:.2f} ثانیه (شروع: {ttft:.2f}s)"
@@ -909,6 +951,321 @@ async def generate_ai_reply(
     return "الان سرورهای هوش مصنوعی شلوغ هستند؛ لطفاً چند ثانیه دیگر دوباره پیام بدهید."
 
 
+# ==============================================================================
+# بخش Guest Mode: صدا زدن ربات در پی‌وی و گروه‌ها (Bot API 10.0)
+# ==============================================================================
+def _build_guest_cta_markup(bot_username: str | None = None) -> InlineKeyboardMarkup:
+    uname = (bot_username or BOT_USERNAME).lstrip("@")
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    f"✨ شروع چت کامل در {BRAND_NAME}",
+                    url=f"https://t.me/{uname}",
+                )
+            ]
+        ]
+    )
+
+
+def _strip_bot_mention(text: str, runtime_username: str | None = None) -> str:
+    cleaned = text or ""
+    handles = {BOT_USERNAME.lstrip("@").lower()}
+    if runtime_username:
+        handles.add(runtime_username.lstrip("@").lower())
+    for h in handles:
+        if not h:
+            continue
+        cleaned = re.sub(
+            rf"(?i)(?:^|\s)@{re.escape(h)}(?=\s|$|[؟?!.,،؛:()\[\]«»])",
+            " ",
+            cleaned,
+        )
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+async def _safe_edit_guest_message(
+    bot,
+    inline_message_id: str,
+    raw_text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> None:
+    text = (raw_text or "").strip() or "پاسخ معتبری دریافت نشد؛ لطفاً دوباره امتحان کنید."
+    if len(text) > 3500:
+        cut = text.rfind("\n", 0, 3450)
+        if cut < 2000:
+            cut = text.rfind(" ", 0, 3450)
+        if cut < 2000:
+            cut = 3450
+        text = text[:cut].strip() + f"\n\n… (برای ادامه پاسخ، وارد {BOT_USERNAME} شوید)"
+
+    formatted = markdown_to_telegram_html(text)
+    if len(formatted) <= 4090:
+        try:
+            await _tg_retry(
+                lambda: bot.edit_message_text(
+                    inline_message_id=inline_message_id,
+                    text=formatted,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=reply_markup,
+                ),
+                retries=2,
+            )
+            return
+        except BadRequest as exc:
+            if "message is not modified" in str(exc).lower():
+                return
+            logger.debug("Guest HTML edit rejected (%s); falling back to plain text", exc)
+        except TelegramError as exc:
+            logger.warning("Guest HTML edit failed: %s", exc)
+
+    try:
+        await _tg_retry(
+            lambda: bot.edit_message_text(
+                inline_message_id=inline_message_id,
+                text=text[:4080],
+                reply_markup=reply_markup,
+            ),
+            retries=2,
+        )
+    except BadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            logger.warning("Guest plain edit failed: %s", exc)
+    except TelegramError as exc:
+        logger.warning("Guest plain edit failed: %s", exc)
+
+
+async def handle_guest_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """پاسخ مستقیم در پی‌وی و گروه‌ها هنگام منشن شدن ربات (Bot API 10.0 Guest Mode) با ایزوله‌سازی کامل حافظه."""
+    global last_success_info
+    guest_msg = getattr(update, "guest_message", None)
+    if not guest_msg:
+        return
+
+    guest_query_id = getattr(guest_msg, "guest_query_id", None)
+    if not guest_query_id:
+        return
+
+    caller = getattr(guest_msg, "guest_bot_caller_user", None) or guest_msg.from_user
+    caller_id = int(caller.id) if caller else 0
+    runtime_uname = getattr(context.bot, "username", None)
+    guest_markup = _build_guest_cta_markup(runtime_uname)
+
+    raw_text = (guest_msg.text or guest_msg.caption or "").strip()
+    clean_text = _strip_bot_mention(raw_text, runtime_uname)
+
+    replied = guest_msg.reply_to_message
+    replied_text = (replied.text or replied.caption or "").strip() if replied else ""
+    quote_obj = getattr(guest_msg, "quote", None)
+    quote_text = (getattr(quote_obj, "text", None) or "").strip() if quote_obj else ""
+    target_replied_text = quote_text or replied_text
+
+    has_any_media = bool(
+        get_image_source(guest_msg)[0]
+        or get_image_source(replied)[0]
+        or get_audio_source(guest_msg)[0]
+        or get_audio_source(replied)[0]
+    )
+
+    # اگر کاربر فقط منشن خالی بدون سؤال، ریپلای یا رسانه ارسال کرد، پاسخ راهنما بده
+    if not clean_text and not target_replied_text and not has_any_media:
+        guide_text = (
+            f"سلام! 👋 من دستیار هوش مصنوعی <b>{html.escape(BRAND_NAME)}</b> هستم.\n\n"
+            f"برای اینکه همین‌جا کمکت کنم، بعد از منشن کردن <code>{html.escape(BOT_USERNAME)}</code> "
+            "سؤالت رو بنویس یا روی پیام، عکس یا ویس مورد نظرت <b>ریپلای</b> کن و منو صدا بزن."
+        )
+        try:
+            await context.bot.answer_guest_query(
+                guest_query_id=guest_query_id,
+                result=InlineQueryResultArticle(
+                    id=uuid.uuid4().hex[:16],
+                    title=f"راهنمای {BRAND_NAME}",
+                    input_message_content=InputTextMessageContent(
+                        message_text=guide_text,
+                        parse_mode=ParseMode.HTML,
+                    ),
+                    reply_markup=guest_markup,
+                ),
+            )
+        except TelegramError as exc:
+            logger.warning("Guest empty-query answer failed: %s", exc)
+        return
+
+    # سپر هویتی آنی (پاسخ مستقیم بدون نیاز به Placeholder)
+    if is_model_identity_question(
+        clean_text,
+        has_image=has_any_media,
+        has_reply=bool(replied or quote_text),
+        is_forwarded=False,
+    ):
+        identity_reply = (
+            f"من <b>مدل هوش مصنوعی اختصاصی ساخته شده توسط {html.escape(BRAND_NAME)}</b> هستم. ✨\n\n"
+            "می‌تونم همین‌جا به سؤالاتت جواب بدم، پیام‌ها و عکس‌ها رو تحلیل کنم و برای امکانات کامل‌تر (ویس فارسی، ساخت عکس و دانلود از اینستاگرام و یوتیوب) در چت اصلی همراهت باشم."
+        )
+        try:
+            await context.bot.answer_guest_query(
+                guest_query_id=guest_query_id,
+                result=InlineQueryResultArticle(
+                    id=uuid.uuid4().hex[:16],
+                    title=f"پاسخ {BRAND_NAME}",
+                    input_message_content=InputTextMessageContent(
+                        message_text=identity_reply,
+                        parse_mode=ParseMode.HTML,
+                    ),
+                    reply_markup=guest_markup,
+                ),
+            )
+            last_success_info = "Guest Identity Guard (Instant - 0.01s)"
+        except TelegramError as exc:
+            logger.warning("Guest identity answer failed: %s", exc)
+        return
+
+    # گام ۱: پاسخ فوری با پیام انتظار برای جلوگیری از منقضی شدن guest_query_id
+    placeholder = InlineQueryResultArticle(
+        id=uuid.uuid4().hex[:16],
+        title=f"پاسخ {BRAND_NAME}",
+        input_message_content=InputTextMessageContent("💭 در حال فکر کردن..."),
+        reply_markup=guest_markup,
+    )
+    try:
+        sent_guest = await _tg_retry(
+            lambda: context.bot.answer_guest_query(
+                guest_query_id=guest_query_id,
+                result=placeholder,
+            ),
+            retries=2,
+        )
+    except TelegramError as exc:
+        logger.warning("answer_guest_query placeholder failed (caller=%s): %s", caller_id, exc)
+        return
+
+    inline_msg_id = getattr(sent_guest, "inline_message_id", None)
+    if not inline_msg_id:
+        logger.warning("answer_guest_query returned no inline_message_id (caller=%s)", caller_id)
+        return
+
+    try:
+        # گام ۲: جمع‌آوری تصویر (از پیام فعلی یا پیام ریپلای‌شده)
+        img_items: list[tuple[bytes, str]] = []
+        img_obj1, mime1 = get_image_source(guest_msg)
+        if img_obj1:
+            try:
+                img_items.append((await download_tg_bytes(img_obj1), mime1 or "image/jpeg"))
+            except Exception as exc:
+                logger.warning("Guest image download failed: %s", exc)
+
+        img_obj2, mime2 = get_image_source(replied)
+        if img_obj2:
+            try:
+                img_items.append((await download_tg_bytes(img_obj2), mime2 or "image/jpeg"))
+            except Exception as exc:
+                logger.warning("Guest replied image download failed: %s", exc)
+
+        # گام ۳: تبدیل ویس به متن (در صورت وجود در پیام فعلی یا پیام ریپلای‌شده)
+        audio_obj, audio_fname, audio_mime, _ = get_audio_source(guest_msg)
+        if audio_obj:
+            try:
+                raw_a = await download_tg_bytes(audio_obj)
+                spoken = await transcribe_voice(raw_a, audio_fname or "voice.ogg", audio_mime or "audio/ogg")
+                if spoken:
+                    clean_text = f"{clean_text}\n{spoken}".strip() if clean_text else spoken
+            except Exception as exc:
+                logger.warning("Guest STT failed: %s", exc)
+
+        rep_audio_obj, rep_audio_fname, rep_audio_mime, _ = get_audio_source(replied)
+        if rep_audio_obj:
+            try:
+                raw_ra = await download_tg_bytes(rep_audio_obj)
+                rep_spoken = await transcribe_voice(
+                    raw_ra, rep_audio_fname or "voice.ogg", rep_audio_mime or "audio/ogg"
+                )
+                if rep_spoken:
+                    target_replied_text = (
+                        f"{target_replied_text}\n{rep_spoken}".strip()
+                        if target_replied_text
+                        else rep_spoken
+                    )
+            except Exception as exc:
+                logger.warning("Guest replied STT failed: %s", exc)
+
+        # گام ۴: ساخت پرامپت دقیق و متناسب با چت (پشتیبانی کامل از ریپلای روی پیام طرف مقابل)
+        if target_replied_text and clean_text:
+            final_prompt = (
+                f"کاربر در یک چت، روی پیام زیر ریپلای کرده و از تو کمک خواسته است:\n"
+                f"«{target_replied_text}»\n\n"
+                f"درخواست کاربر:\n{clean_text}\n\n"
+                f"پاسخ را مستقیم، دقیق، روان و مناسب ارسال در همان چت بنویس."
+            )
+        elif target_replied_text:
+            final_prompt = (
+                f"کاربر در یک چت روی پیام زیر ریپلای کرده و تو را منشن کرده است. "
+                f"پاسخ دقیق، کوتاه و مفید به این پیام بده:\n«{target_replied_text}»"
+            )
+        elif clean_text:
+            final_prompt = clean_text
+        elif img_items:
+            final_prompt = (
+                "لطفاً این دو تصویر را بررسی و با هم مقایسه کن."
+                if len(img_items) > 1
+                else "لطفاً این تصویر را بررسی و تحلیل کن."
+            )
+        else:
+            await _safe_edit_guest_message(
+                context.bot,
+                inline_msg_id,
+                "متن یا محتوای قابل پردازشی دریافت نشد؛ لطفاً سؤالت را کنار منشن بنویس.",
+                reply_markup=guest_markup,
+            )
+            return
+
+        image_data_urls = [
+            f"data:{mime};base64,{base64.b64encode(raw_b).decode('utf-8')}"
+            for raw_b, mime in img_items[:2]
+        ]
+        is_fast = is_simple_casual_message(
+            clean_text,
+            has_image=bool(image_data_urls),
+            has_reply=bool(target_replied_text),
+            is_forwarded=False,
+        )
+
+        # گام ۵: تولید پاسخ با حافظه کاملاً ایزوله (persist_history=False برای حفظ حریم خصوصی کاربر)
+        reply = await generate_ai_reply(
+            user_id=caller_id,
+            chat_id=0,
+            prompt_text=final_prompt,
+            image_data_urls=image_data_urls,
+            status_message=None,
+            history=deque(),
+            draft_id=None,
+            first_token_event=None,
+            is_fast=is_fast,
+            persist_history=False,
+            inline_message_id=inline_msg_id,
+            inline_bot=context.bot,
+            inline_reply_markup=guest_markup,
+        )
+        await _safe_edit_guest_message(
+            context.bot,
+            inline_msg_id,
+            reply,
+            reply_markup=guest_markup,
+        )
+    except Exception as exc:
+        logger.exception("خطا در پردازش Guest Mode (caller=%s): %s", caller_id, exc)
+        safe_err = _format_user_error(
+            caller_id,
+            exc,
+            "در انجام این درخواست خطای موقتی رخ داد؛ لطفاً چند ثانیه دیگر دوباره امتحان کنید.",
+        )
+        await _safe_edit_guest_message(
+            context.bot,
+            inline_msg_id,
+            safe_err,
+            reply_markup=guest_markup,
+        )
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
     admin_input_states.pop(user_id, None)
@@ -920,6 +1277,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"من دستیار هوش مصنوعی چندرسانه‌ای <b>{html.escape(BRAND_NAME)}</b> هستم.\n\n"
         "کارهایی که می‌تونی همین الان از من بخوای:\n"
         "• 💬 <b>گفت‌وگو و تحلیل تصویر:</b> هر سؤال متنی، پیام فورواردی یا عکسی بفرست (حتی مقایسه دو عکس با ریپلای!).\n"
+        f"• 🤝 <b>پاسخ داخل پی‌وی و گروه‌ها:</b> در هر چتی با منشن کردن <code>{html.escape(BOT_USERNAME)}</code> (یا ریپلای روی پیام طرف مقابل) همون‌جا جواب می‌دم!\n"
         "• 📥 <b>دانلود از اینستاگرام و شبکه‌های اجتماعی:</b> فقط لینک ریلز، پست، تیک‌تاک یا یوتیوب رو بفرست تا برات دانلود کنم (اگه آهنگ داشته باشه، دکمه دانلود موزیکش هم زیرش میاد!).\n"
         "• 🔎 <b>جستجو و ارسال عکس واقعی:</b> عکس هر محصول، برند یا مدلی رو بخوای از گوگل برات پیدا می‌کنم و می‌فرستم.\n"
         "• 🎧 <b>جستجو و تشخیص موزیک:</b> اسم آهنگ رو بگو یا روی لینک/ویدیو ریپلای کن و بگو «آهنگشو بفرست» تا موزیک کاملش رو برات بفرستم.\n"
@@ -952,11 +1310,7 @@ async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def _build_debug_html() -> str:
-    await asyncio.gather(
-        ensure_voices_loaded(),
-        ensure_music_detect_settings_loaded(),
-        ensure_tts_latency_loaded(),
-    )
+    await asyncio.gather(ensure_voices_loaded(), ensure_music_detect_settings_loaded())
     now = time.monotonic()
     lines = []
     for p in _get_ordered_providers(is_fast=False):
@@ -1011,7 +1365,8 @@ async def _build_debug_html() -> str:
     header_html = (
         f"<b>سرویس‌های چت و ویژن:</b>\n{html.escape(provider_summary)}\n"
         f"• اولویت تخصصی (Pro): <code>{html.escape(CHAT_PROVIDER_ORDER)}</code>\n"
-        f"• اولویت احوالپرسی (Fast): <code>{html.escape(FAST_CHAT_PROVIDER_ORDER)}</code>\n\n"
+        f"• اولویت احوالپرسی (Fast): <code>{html.escape(FAST_CHAT_PROVIDER_ORDER)}</code>\n"
+        f"• حالت مهمان (Guest Mode): ✅ فعال (ایزوله + استریم)\n\n"
         f"<b>سرویس‌های چندرسانه‌ای:</b>\n"
         f"• Social Downloader Worker: {worker_status}\n"
         f"• Cloudflare Image/Edit: {cf_status}\n"
@@ -2077,12 +2432,8 @@ async def _send_tts_voice_reply(
     is_override: bool = False,
 ) -> Message:
     global last_success_info
-    t_total = time.monotonic()
-    await ensure_tts_latency_loaded()
-    content_key = build_tts_cache_key(
-        text, gender=voice["gender"], voice_id=voice.get("reference_id", "")
-    )
-    cached_fid = await get_tts_cache_file_id(content_key) if content_key else None
+    cache_key = (chat_id, source_msg_id, voice["key"], voice.get("reference_id", ""))
+    cached_fid = _lru_get(tts_audio_file_cache, cache_key)
 
     role_tag = "پیش‌فرض" if not is_override else (voice.get("style") or gender_label(voice["gender"]))
     caption = (
@@ -2094,30 +2445,19 @@ async def _send_tts_voice_reply(
     _fire_and_forget(record_user_recent_voice(user_id, voice["key"]))
     markup = _build_voice_msg_markup(prefs, voice)
 
-    sent: Message | None = None
     if cached_fid:
-        try:
-            sent = await _tg_retry(
-                lambda: bot.send_voice(
-                    chat_id=chat_id,
-                    voice=cached_fid,
-                    caption=caption,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=markup,
-                    reply_to_message_id=reply_to_id,
-                ),
-                retries=2,
-            )
-            last_success_info = (
-                f"TTS Cache Hit ({voice['name']} | {time.monotonic() - t_total:.2f}s)"
-            )
-        except BadRequest:
-            # در صورت نامعتبر شدن file_id کش‌شده، خودکار پاک و مجدداً تولید می‌شود
-            if content_key:
-                _fire_and_forget(delete_tts_cache_file_id(content_key))
-            cached_fid = None
-
-    if sent is None:
+        sent = await _tg_retry(
+            lambda: bot.send_voice(
+                chat_id=chat_id,
+                voice=cached_fid,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                reply_markup=markup,
+                reply_to_message_id=reply_to_id,
+            ),
+            retries=3,
+        )
+    else:
         stop_event = asyncio.Event()
         draft_stop_event = asyncio.Event()
         indicator_task = asyncio.create_task(
@@ -2127,8 +2467,8 @@ async def _send_tts_voice_reply(
             ogg_bytes, engine = await generate_persian_voice(
                 text, gender=voice["gender"], voice_id=voice.get("reference_id", "")
             )
+            last_success_info = f"TTS ({engine} | {voice['name']})"
             draft_stop_event.set()
-            t_tg = time.monotonic()
             sent = await _tg_retry(
                 lambda: bot.send_voice(
                     chat_id=chat_id,
@@ -2142,10 +2482,8 @@ async def _send_tts_voice_reply(
                 ),
                 retries=3,
             )
-            tg_s = time.monotonic() - t_tg
-            last_success_info = f"TTS ({engine} | tg:{tg_s:.2f}s | {voice['name']})"
-            if content_key and sent.voice and sent.voice.file_id:
-                _fire_and_forget(save_tts_cache_file_id(content_key, sent.voice.file_id))
+            if sent.voice and sent.voice.file_id:
+                _lru_put(tts_audio_file_cache, cache_key, sent.voice.file_id, MAX_TTS_AUDIO_CACHE)
         finally:
             draft_stop_event.set()
             stop_event.set()
@@ -2166,7 +2504,7 @@ async def _send_tts_voice_reply(
         MAX_VOICE_ORIGIN_CACHE,
     )
 
-    if is_override and await should_show_voice_tip_today(user_id):
+    if is_override:
         tip_text = (
             f"💡 این ویس با صدای <b>{html.escape(voice['name'])}</b> ساخته شد.\n"
             "برای تغییر دائمی گوینده پیش‌فرض، دکمه زیر را بزن یا دستور /setvoice را باز کن."
@@ -2488,10 +2826,13 @@ async def voice_action_callback_handler(update: Update, context: ContextTypes.DE
             pass
 
         if action == "use":
-            prefs_tmp = await get_user_voice_prefs(user_id)
-            orig_v = get_voice_by_key(origin.get("voice_key", "")) or get_active_voice(prefs_tmp)
-            restored = _build_voice_msg_markup(prefs_tmp, orig_v)
-            _fire_and_forget(query.message.edit_reply_markup(reply_markup=restored))
+            try:
+                prefs_tmp = await get_user_voice_prefs(user_id)
+                orig_v = get_voice_by_key(origin.get("voice_key", "")) or get_active_voice(prefs_tmp)
+                restored = _build_voice_msg_markup(prefs_tmp, orig_v)
+                await query.message.edit_reply_markup(reply_markup=restored)
+            except TelegramError:
+                pass
 
         active_tts_users.add(user_id)
         try:
@@ -2523,11 +2864,7 @@ async def voice_action_callback_handler(update: Update, context: ContextTypes.DE
 # بخش 2: پنل مدیریتی ربات (/admin)
 # ==============================================================================
 async def _render_admin_home() -> tuple[str, InlineKeyboardMarkup]:
-    await asyncio.gather(
-        ensure_voices_loaded(),
-        ensure_music_detect_settings_loaded(),
-        ensure_tts_latency_loaded(),
-    )
+    await asyncio.gather(ensure_voices_loaded(), ensure_music_detect_settings_loaded())
     users_total = await get_users_count()
     f_all = get_voices_by_gender("female")
     m_all = get_voices_by_gender("male")
@@ -2536,7 +2873,6 @@ async def _render_admin_home() -> tuple[str, InlineKeyboardMarkup]:
     ps = get_voice_page_size()
     bg_on = is_bg_music_detect_enabled()
     bg_txt = "روشن ✅" if bg_on else "خاموش ❌"
-    lat_lbl = tts_latency_label()
 
     text = (
         f"🛡 <b>پنل مدیریت ربات — {html.escape(BRAND_NAME)}</b>\n\n"
@@ -2546,14 +2882,12 @@ async def _render_admin_home() -> tuple[str, InlineKeyboardMarkup]:
         + f"\n• صفحه‌بندی کاربران: <b>{ps}</b> گوینده در صفحه (با جذب صفحه تک‌تایی)\n"
         f"• پیش‌فرض کلی کاربران جدید: <b>{g_def}</b>\n"
         f"• تشخیص موزیک پس‌زمینه ویس‌ها (حالت کافه): <b>{bg_txt}</b>\n"
-        f"• حالت تولید ویس (Latency): <b>{html.escape(lat_lbl)}</b>\n"
         f"• دیتابیس: {html.escape(get_storage_status())}\n\n"
         "بخش مورد نظر را انتخاب کنید:"
     )
     markup = InlineKeyboardMarkup([
         [InlineKeyboardButton("🎙 مدیریت و مرتب‌سازی گوینده‌ها", callback_data="adm:vlist:f")],
         [InlineKeyboardButton(f"🎧 موزیک پس‌زمینه ویس‌ها: {bg_txt}", callback_data="adm:bgmus")],
-        [InlineKeyboardButton(f"⚡ حالت ویس: {lat_lbl}", callback_data="adm:ttslat")],
         [
             InlineKeyboardButton("📢 راهنمای همگانی", callback_data="adm:bcast"),
             InlineKeyboardButton("📊 گزارش سیستم (Debug)", callback_data="adm:debug"),
@@ -2994,20 +3328,6 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         text, markup = await _render_admin_home()
         toast = (
             f"تشخیص موزیک پس‌زمینه ویس‌ها {'روشن ✅' if new_state else 'خاموش ❌'} شد"
-            + ("" if saved else " (خطای Redis)")
-        )
-        try:
-            await query.answer(toast)
-            await query.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
-        except TelegramError:
-            pass
-        return
-
-    if action == "ttslat":
-        new_mode, saved = await cycle_tts_latency()
-        text, markup = await _render_admin_home()
-        toast = (
-            f"حالت تولید ویس به {tts_latency_label(new_mode)} تغییر یافت ✅"
             + ("" if saved else " (خطای Redis)")
         )
         try:
@@ -4073,7 +4393,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     await _record_history_turn(
                         user_id,
                         history,
-                        current_text or f"[لینک شبکه اجتماعی: {social_dl_url}]",
+                        current_text or f"[لینک شبکه اجتماعی: {social_url}]",
                         f"[محتوای لینک دانلود و ارسال شد: {social_dl_url}]",
                     )
                 finally:
@@ -4676,6 +4996,9 @@ def main() -> None:
         .post_shutdown(_post_shutdown)
         .build()
     )
+    # ثبت هندلر Guest Mode در ابتدای صف تا هیچ دستور یا هندلر عادی پیام مهمان را نگیرد
+    app.add_handler(MessageHandler(filters.UpdateType.GUEST_MESSAGE, handle_guest_message))
+
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("reset", reset_command))
     app.add_handler(CommandHandler("debug", debug_command))
@@ -4708,12 +5031,13 @@ def main() -> None:
             | filters.VIDEO_NOTE
         )
         & ~filters.COMMAND
+        & ~filters.UpdateType.GUEST_MESSAGE
     )
     app.add_handler(MessageHandler(supported_filters, handle_message))
     app.add_error_handler(_global_error_handler)
 
     logger.info("ربات چندرسانه‌ای %s با موفقیت اجرا شد.", BRAND_NAME)
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
