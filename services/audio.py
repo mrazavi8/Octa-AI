@@ -36,7 +36,12 @@ FISH_TTS_URL = "https://api.fish.audio/v1/tts"
 FISH_QUOTA_COOLDOWN = 6 * 3600   # ۶ ساعت استراحت برای اتمام اعتبار یا خطای کلید
 FISH_RATE_COOLDOWN = 300         # ۵ دقیقه استراحت برای محدودیت نرخ درخواست (429)
 FISH_TEMP_COOLDOWN = 120         # ۲ دقیقه استراحت برای خطای موقت سرور
-MAX_READ_TIMEOUT_RETRIES = 2     # جلوگیری از قفل شدن چنددقیقه‌ای روی همه‌ی کلیدها
+MAX_READ_TIMEOUT_RETRIES = 2     # سقف تکرار تایم‌اوت برای هر تکه
+
+# تنظیمات تکه‌بندی موازی برای افزایش سرعت تحویل ویس‌های متوسط و بلند
+TTS_CHUNK_THRESHOLD = 280        # متن‌های کوتاه‌تر در یک درخواست تکی ارسال می‌شوند
+TTS_CHUNK_TARGET = 240           # اندازه هدف هر تکه در پردازش موازی
+TTS_MAX_PARALLEL_CHUNKS = 5      # هماهنگ با سقف ۵ درخواست همزمان اکانت رایگان Fish Audio
 
 _PERSIAN_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
 _LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
@@ -45,6 +50,7 @@ _BIDI_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]+")
 _EMOJI_STRIP_RE = re.compile(r"[\U0001F1E0-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]+")
 _TR_HEADER_RE = re.compile(r"^\s*ترجمه\s*\([^)\n]{1,60}\)\s*:?\s*", re.UNICODE)
 _TR_NOTE_RE = re.compile(r"^\s*متن\s+مبدأ\s+[^\n]{1,80}ترجمه\s+شد\.?\s*", re.UNICODE)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!؟?؛\n])\s+")
 
 _fish_rr: int = 0
 _fish_cooldowns: dict[str, float] = {}
@@ -59,8 +65,8 @@ class _FishAudioError(RuntimeError):
 
 
 def _resolve_latency(latency: str | None = None) -> str:
-    mode = (latency if latency is not None else (get_tts_latency() or "normal")).strip().lower()
-    return mode if mode in VALID_TTS_LATENCIES else "normal"
+    mode = (latency if latency is not None else (get_tts_latency() or "balanced")).strip().lower()
+    return mode if mode in VALID_TTS_LATENCIES else "balanced"
 
 
 def _get_fish_http() -> httpx.AsyncClient:
@@ -68,8 +74,8 @@ def _get_fish_http() -> httpx.AsyncClient:
     loop_id = id(asyncio.get_running_loop())
     if _fish_http is None or _fish_http.is_closed or _fish_http_loop_id != loop_id:
         _fish_http = httpx.AsyncClient(
-            timeout=httpx.Timeout(connect=10.0, read=90.0, write=15.0, pool=10.0),
-            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+            timeout=httpx.Timeout(45.0, connect=8.0),
+            limits=httpx.Limits(max_keepalive_connections=15, max_connections=30),
         )
         _fish_http_loop_id = loop_id
     return _fish_http
@@ -109,9 +115,9 @@ def get_tts_pool_status() -> str:
     cooling = len(FISH_AUDIO_API_KEYS) - ready
     lat = _resolve_latency()
     voice_info = "صدای فارسی اختصاصی" if (FISH_VOICE_FEMALE or FISH_VOICE_MALE) else "صدای پیش‌فرض"
-    lat_note = "no-latency" if FISH_AUDIO_MODEL.lower() == "s3-pro-free" else lat
+    lat_note = "balanced(auto)" if FISH_AUDIO_MODEL.lower() == "s3-pro-free" else lat
     return (
-        f"✅ Fish Audio [{FISH_AUDIO_MODEL} | mp3 | {lat_note} | {voice_info}] "
+        f"✅ Fish Audio [{FISH_AUDIO_MODEL} | opus | {lat_note} | {voice_info}] "
         f"({ready} اکانت آماده | ⏳ {cooling} در استراحت | کل: {len(FISH_AUDIO_API_KEYS)})"
     )
 
@@ -136,6 +142,48 @@ def _clean_text_for_tts(text: str) -> str:
     return cleaned.strip()[:2000]
 
 
+def _split_text_for_parallel_tts(text: str) -> list[str]:
+    """تقسیم هوشمند متن بلند به حداکثر ۵ تکه روی مرز جملات و پاراگراف‌ها"""
+    if len(text) <= TTS_CHUNK_THRESHOLD:
+        return [text]
+
+    # اندازه هدف داینامیک تا تعداد کل تکه‌ها از TTS_MAX_PARALLEL_CHUNKS بیشتر نشود
+    target = max(TTS_CHUNK_TARGET, (len(text) + TTS_MAX_PARALLEL_CHUNKS - 1) // TTS_MAX_PARALLEL_CHUNKS)
+    raw_parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(text) if p.strip()]
+
+    # اگر جمله‌ای به تنهایی خیلی بلند بود، روی ویرگول یا فاصله بشکند
+    units: list[str] = []
+    for part in raw_parts:
+        if len(part) <= target + 80:
+            units.append(part)
+            continue
+        words = part.split(" ")
+        cur = ""
+        for w in words:
+            cand = f"{cur} {w}".strip() if cur else w
+            if len(cand) > target and cur:
+                units.append(cur)
+                cur = w
+            else:
+                cur = cand
+        if cur:
+            units.append(cur)
+
+    chunks: list[str] = []
+    buf = ""
+    for u in units:
+        cand = f"{buf} {u}".strip() if buf else u
+        if len(cand) > target and buf and len(chunks) < TTS_MAX_PARALLEL_CHUNKS - 1:
+            chunks.append(buf)
+            buf = u
+        else:
+            buf = cand
+    if buf:
+        chunks.append(buf)
+
+    return chunks or [text]
+
+
 def _is_predominantly_persian(clean_text: str) -> bool:
     fa_cnt = len(_PERSIAN_CHAR_RE.findall(clean_text))
     other_cnt = len(_CJK_CHAR_RE.findall(clean_text)) + len(_LATIN_CHAR_RE.findall(clean_text))
@@ -148,12 +196,10 @@ def _pick_voice_id(gender: str) -> str:
     return FISH_VOICE_FEMALE or FISH_VOICE_MALE
 
 
-def _read_timeout_for_text(clean_text: str, is_fa: bool) -> float:
-    if FISH_AUDIO_MODEL.lower() == "s3-pro-free":
-        return 110.0 if len(clean_text) >= 300 else 90.0
+def _read_timeout_for_chunk(chunk_text: str, is_fa: bool) -> float:
     if not is_fa:
-        return 35.0 if len(clean_text) < 250 else 50.0
-    return 65.0 if len(clean_text) >= 300 else 45.0
+        return 25.0 if len(chunk_text) < 280 else 38.0
+    return 48.0 if len(chunk_text) >= 320 else 36.0
 
 
 def build_tts_cache_key(
@@ -169,7 +215,7 @@ def build_tts_cache_key(
     has_cjk = bool(_CJK_CHAR_RE.search(clean))
     resolved_vid = "default-cjk" if has_cjk else ((voice_id or "").strip() or _pick_voice_id(gender) or gender)
     lat = _resolve_latency(latency)
-    seed = f"{FISH_AUDIO_MODEL}|mp3-{lat}|{resolved_vid}|{norm}"
+    seed = f"{FISH_AUDIO_MODEL}|opus-{lat}|{resolved_vid}|{norm}"
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
 
 
@@ -212,7 +258,8 @@ async def transcribe_voice(
     raise RuntimeError("امکان پردازش فایل صوتی در حال حاضر فراهم نشد.")
 
 
-async def _to_telegram_ogg(raw: bytes, ext: str = ".mp3") -> bytes:
+async def _to_telegram_ogg(raw: bytes, ext: str = ".opus") -> bytes:
+    """تبدیل صوت به OGG/Opus استاندارد تلگرام (فقط در صورت نیاز)"""
     in_path, out_path = "", ""
     try:
         with tempfile.NamedTemporaryFile(suffix=ext, dir="/tmp", delete=False) as f:
@@ -242,6 +289,53 @@ async def _to_telegram_ogg(raw: bytes, ext: str = ".mp3") -> bytes:
                     pass
 
 
+async def _concat_audio_chunks_to_ogg(chunks: list[bytes]) -> bytes:
+    """اتصال تمیز چند تکه صوتی به یک ویس OGG/Opus یکپارچه با مدت‌زمان و ویوفرم دقیق تلگرام"""
+    if len(chunks) == 1:
+        # اگر خروجی مستقیم Fish Audio از قبل کانتینر OGG/Opus باشد، بدون FFmpeg برمی‌گردد
+        if chunks[0].startswith(b"OggS"):
+            return chunks[0]
+        return await _to_telegram_ogg(chunks[0], ext=".opus")
+
+    temp_files: list[str] = []
+    out_path = ""
+    try:
+        cmd = ["ffmpeg", "-y"]
+        for raw in chunks:
+            ext = ".ogg" if raw.startswith(b"OggS") else ".mp3"
+            with tempfile.NamedTemporaryFile(suffix=ext, dir="/tmp", delete=False) as f:
+                f.write(raw)
+                temp_files.append(f.name)
+                cmd.extend(["-i", f.name])
+
+        with tempfile.NamedTemporaryFile(suffix=".ogg", dir="/tmp", delete=False) as f_out:
+            out_path = f_out.name
+
+        filter_inputs = "".join(f"[{i}:a]" for i in range(len(temp_files)))
+        cmd.extend([
+            "-filter_complex", f"{filter_inputs}concat=n={len(temp_files)}:v=0:a=1[outa]",
+            "-map", "[outa]",
+            "-c:a", "libopus", "-b:a", "48k", "-vbr", "on", "-application", "voip",
+            out_path,
+        ])
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
+        )
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=35.0)
+        if proc.returncode != 0:
+            raise RuntimeError(f"ffmpeg concat error: {err.decode(errors='ignore')[:180]}")
+        with open(out_path, "rb") as f_res:
+            return f_res.read()
+    finally:
+        for p in (*temp_files, out_path):
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+
 async def _fish_audio_tts(
     api_key: str,
     text: str,
@@ -249,7 +343,7 @@ async def _fish_audio_tts(
     voice_id: str = "",
     latency: str | None = None,
     use_reference: bool = True,
-    read_timeout: float = 90.0,
+    read_timeout: float = 40.0,
 ) -> bytes:
     lat = _resolve_latency(latency)
     headers = {
@@ -259,10 +353,9 @@ async def _fish_audio_tts(
     }
     payload: dict[str, object] = {
         "text": text,
-        "format": "mp3",
-        "mp3_bitrate": 128,
+        "format": "opus",
     }
-    # طبق مستندات مدل‌کارت S3 Pro، روی مدل s3-pro-free فیلد latency نباید ارسال شود
+    # روی مدل s3-pro-free حالت پیش‌فرض خودکار balanced است
     if FISH_AUDIO_MODEL.lower() != "s3-pro-free":
         payload["latency"] = lat
 
@@ -275,77 +368,46 @@ async def _fish_audio_tts(
         FISH_TTS_URL,
         headers=headers,
         json=payload,
-        timeout=httpx.Timeout(read=read_timeout, connect=10.0, write=15.0, pool=10.0),
+        timeout=httpx.Timeout(read=read_timeout, connect=8.0, write=10.0, pool=10.0),
     )
     if resp.status_code != 200:
         raise _FishAudioError(resp.status_code, resp.text[:240])
-    if len(resp.content) < 1024:
+    if len(resp.content) < 512:
         raise _FishAudioError(500, "Empty audio returned from Fish Audio")
     return resp.content
 
 
-async def generate_persian_voice(
-    text: str,
-    gender: str = "female",
-    voice_id: str = "",
-    latency: str | None = None,
-) -> tuple[bytes, str]:
-    global _last_tts_error
-    clean = _clean_text_for_tts(text)
-    if not clean:
-        raise RuntimeError("متن معتبری برای تبدیل به صدا وجود ندارد.")
-
-    if not FISH_AUDIO_API_KEYS:
-        _last_tts_error = "FISH_AUDIO_API_KEYS در Railway تنظیم نشده است."
-        raise RuntimeError(_last_tts_error)
-
+async def _synthesize_single_chunk(
+    chunk_text: str,
+    gender: str,
+    voice_id: str,
+    lat: str,
+    has_cjk: bool,
+    is_fa: bool,
+) -> tuple[bytes, int, bool]:
+    """تولید یک تکه صوتی با چرخش خودکار روی اکانت‌های آماده"""
     ordered_keys = _get_ordered_fish_keys()
     if not ordered_keys:
-        _last_tts_error = "تمام اکانت‌های Fish Audio موقتاً در استراحت (Cooldown) هستند."
-        raise RuntimeError(_last_tts_error)
+        raise RuntimeError("تمام اکانت‌های Fish Audio موقتاً در استراحت (Cooldown) هستند.")
 
-    if latency is None:
-        await ensure_tts_latency_loaded()
-    lat = _resolve_latency(latency)
-    has_cjk = bool(_CJK_CHAR_RE.search(clean))
-    is_fa = _is_predominantly_persian(clean)
-    read_timeout = _read_timeout_for_text(clean, is_fa=is_fa)
-
+    read_timeout = _read_timeout_for_chunk(chunk_text, is_fa=is_fa)
     errors: list[str] = []
     timeout_hits = 0
 
     for acc_num, api_key in ordered_keys:
         use_ref = (not has_cjk) and (is_fa or timeout_hits == 0)
         try:
-            t0 = time.monotonic()
-            mp3 = await _fish_audio_tts(
+            audio_bytes = await _fish_audio_tts(
                 api_key,
-                clean,
+                chunk_text,
                 gender,
                 voice_id=voice_id,
                 latency=lat,
                 use_reference=use_ref,
                 read_timeout=read_timeout,
             )
-            api_s = time.monotonic() - t0
-
-            t1 = time.monotonic()
-            ogg = await _to_telegram_ogg(mp3, ext=".mp3")
-            conv_s = time.monotonic() - t1
-
             _fish_cooldowns.pop(api_key, None)
-            _last_tts_error = ""
-            ref_tag = "" if use_ref else " | default-voice"
-            timing = f"api:{api_s:.2f}s, ffmpeg:{conv_s:.2f}s"
-            logger.info(
-                "TTS موفق با Fish Audio Acc#%d (%s | %s%s | %s)",
-                acc_num,
-                FISH_AUDIO_MODEL,
-                lat,
-                ref_tag,
-                timing,
-            )
-            return ogg, f"Fish Audio #Acc{acc_num} ({FISH_AUDIO_MODEL} | {lat}{ref_tag} | {timing})"
+            return audio_bytes, acc_num, use_ref
         except _FishAudioError as exc:
             err_msg = f"Acc#{acc_num} -> {str(exc)[:180]}"
             errors.append(err_msg)
@@ -370,12 +432,13 @@ async def generate_persian_voice(
         except httpx.ReadTimeout:
             timeout_hits += 1
             mode_note = "ref" if use_ref else "default-voice"
-            preview = clean[:30].replace("\n", " ")
-            err_msg = f"Acc#{acc_num} -> ReadTimeout ({read_timeout:.0f}s, {mode_note}, len={len(clean)}, txt={preview!r})"
+            preview = chunk_text[:30].replace("\n", " ")
+            err_msg = (
+                f"Acc#{acc_num} -> ReadTimeout "
+                f"({read_timeout:.0f}s, {mode_note}, len={len(chunk_text)}, txt={preview!r})"
+            )
             errors.append(err_msg)
             logger.warning("Fish Audio %s", err_msg)
-            # بستن سوکت keep-alive گیرکرده تا تلاش بعدی روی اتصال تازه برود
-            await close_audio_http()
             if timeout_hits >= MAX_READ_TIMEOUT_RETRIES:
                 break
         except Exception as exc:
@@ -384,7 +447,77 @@ async def generate_persian_voice(
             logger.warning("Fish Audio %s", err_msg)
             _fish_cooldowns[api_key] = time.monotonic() + FISH_TEMP_COOLDOWN
 
-    _last_tts_error = " | ".join(errors[-2:])
-    raise RuntimeError(f"تولید ویس با Fish Audio ناموفق بود ({_last_tts_error[:220]})")
+    raise RuntimeError(" | ".join(errors[-2:]) if errors else "خطای ناشناخته در Fish Audio")
+
+
+async def generate_persian_voice(
+    text: str,
+    gender: str = "female",
+    voice_id: str = "",
+    latency: str | None = None,
+) -> tuple[bytes, str]:
+    global _last_tts_error
+    clean = _clean_text_for_tts(text)
+    if not clean:
+        raise RuntimeError("متن معتبری برای تبدیل به صدا وجود ندارد.")
+
+    if not FISH_AUDIO_API_KEYS:
+        _last_tts_error = "FISH_AUDIO_API_KEYS در Railway تنظیم نشده است."
+        raise RuntimeError(_last_tts_error)
+
+    if not _get_ordered_fish_keys():
+        _last_tts_error = "تمام اکانت‌های Fish Audio موقتاً در استراحت (Cooldown) هستند."
+        raise RuntimeError(_last_tts_error)
+
+    if latency is None:
+        await ensure_tts_latency_loaded()
+    lat = _resolve_latency(latency)
+    has_cjk = bool(_CJK_CHAR_RE.search(clean))
+    is_fa = _is_predominantly_persian(clean)
+    chunks = _split_text_for_parallel_tts(clean)
+
+    t0 = time.monotonic()
+    try:
+        results = await asyncio.gather(
+            *[
+                _synthesize_single_chunk(
+                    chunk,
+                    gender=gender,
+                    voice_id=voice_id,
+                    lat=lat,
+                    has_cjk=has_cjk,
+                    is_fa=is_fa,
+                )
+                for chunk in chunks
+            ]
+        )
+    except Exception as exc:
+        _last_tts_error = str(exc)[:220]
+        raise RuntimeError(f"تولید ویس با Fish Audio ناموفق بود ({_last_tts_error})") from exc
+    api_s = time.monotonic() - t0
+
+    audio_parts = [r[0] for r in results]
+    used_accs = sorted({r[1] for r in results})
+    all_used_ref = all(r[2] for r in results)
+
+    t1 = time.monotonic()
+    ogg = await _concat_audio_chunks_to_ogg(audio_parts)
+    conv_s = time.monotonic() - t1
+
+    _last_tts_error = ""
+    acc_label = f"#Acc{used_accs[0]}" if len(used_accs) == 1 else f"#Accs{','.join(map(str, used_accs))}"
+    ref_tag = "" if all_used_ref else " | default-voice"
+    chunk_tag = f" | {len(chunks)}chunks" if len(chunks) > 1 else " | direct-opus"
+    timing = f"api:{api_s:.2f}s, ffmpeg:{conv_s:.2f}s"
+    logger.info(
+        "TTS موفق با Fish Audio %s (%s | %s%s%s | %s)",
+        acc_label,
+        FISH_AUDIO_MODEL,
+        lat,
+        ref_tag,
+        chunk_tag,
+        timing,
+    )
+    return ogg, f"Fish Audio {acc_label} ({FISH_AUDIO_MODEL} | {lat}{ref_tag}{chunk_tag} | {timing})"
 
 # END_OF_AUDIO_FILE
