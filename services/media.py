@@ -88,9 +88,16 @@ async def enhance_prompt_to_english(prompt: str, is_edit: bool = False) -> str:
             "Include lens, studio/cinematic lighting, realistic materials, and depth of field. No random text. Return ONLY the English prompt."
         )
     )
-    translators = [(p["client"], p["models"][0], p["name"]) for p in PROVIDERS if p["models"]]
-    if groq_client and not any(t[2] == "Groq" for t in translators):
+    # اولویت با مدل‌های سریع (Groq -> Gemini) تا هم تأخیر کم شود و هم سقف توکن توسط مدل‌های استدلالی مصرف نشود
+    translators: list[tuple] = []
+    if groq_client:
         translators.append((groq_client, GROQ_ROUTER_MODEL, "Groq"))
+    for p in PROVIDERS:
+        if p["models"] and p["name"] != "Groq" and "gemini" in p["name"].lower():
+            translators.append((p["client"], p["models"][0], p["name"]))
+    for p in PROVIDERS:
+        if p["models"] and all(t[2] != p["name"] for t in translators):
+            translators.append((p["client"], p["models"][0], p["name"]))
 
     for client, model, name in translators:
         try:
@@ -99,7 +106,7 @@ async def enhance_prompt_to_english(prompt: str, is_edit: bool = False) -> str:
                     model=model,
                     messages=[{"role": "system", "content": sys_msg}, {"role": "user", "content": prompt}],
                     temperature=0.35,
-                    max_tokens=300,
+                    max_tokens=450,
                 ),
                 timeout=15.0,
             )
