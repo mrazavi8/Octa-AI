@@ -68,7 +68,7 @@ def _get_fish_http() -> httpx.AsyncClient:
     loop_id = id(asyncio.get_running_loop())
     if _fish_http is None or _fish_http.is_closed or _fish_http_loop_id != loop_id:
         _fish_http = httpx.AsyncClient(
-            timeout=httpx.Timeout(45.0, connect=8.0),
+            timeout=httpx.Timeout(connect=10.0, read=90.0, write=15.0, pool=10.0),
             limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
         )
         _fish_http_loop_id = loop_id
@@ -149,9 +149,11 @@ def _pick_voice_id(gender: str) -> str:
 
 
 def _read_timeout_for_text(clean_text: str, is_fa: bool) -> float:
+    if FISH_AUDIO_MODEL.lower() == "s3-pro-free":
+        return 110.0 if len(clean_text) >= 300 else 90.0
     if not is_fa:
-        return 20.0 if len(clean_text) < 250 else 32.0
-    return 45.0 if len(clean_text) >= 300 else 28.0
+        return 35.0 if len(clean_text) < 250 else 50.0
+    return 65.0 if len(clean_text) >= 300 else 45.0
 
 
 def build_tts_cache_key(
@@ -247,7 +249,7 @@ async def _fish_audio_tts(
     voice_id: str = "",
     latency: str | None = None,
     use_reference: bool = True,
-    read_timeout: float = 78.0,
+    read_timeout: float = 90.0,
 ) -> bytes:
     lat = _resolve_latency(latency)
     headers = {
@@ -273,7 +275,7 @@ async def _fish_audio_tts(
         FISH_TTS_URL,
         headers=headers,
         json=payload,
-        timeout=httpx.Timeout(read=read_timeout, connect=8.0, write=10.0, pool=10.0),
+        timeout=httpx.Timeout(read=read_timeout, connect=10.0, write=15.0, pool=10.0),
     )
     if resp.status_code != 200:
         raise _FishAudioError(resp.status_code, resp.text[:240])
