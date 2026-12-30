@@ -1,0 +1,60 @@
+name: Pre-Warm TTS Voice Cache
+
+on:
+  schedule:
+    - cron: "30 22 * * *" # هر شب ساعت 02:00 بامداد به وقت تهران
+  workflow_dispatch:
+    inputs:
+      max_new:
+        description: "Max new TTS clips to generate in this run"
+        required: false
+        default: "40"
+      top_voices:
+        description: "Number of top popular voices to warm (1-12)"
+        required: false
+        default: "4"
+      dry_run:
+        description: "Dry run without calling Fish Audio or Telegram"
+        required: false
+        default: "false"
+
+concurrency:
+  group: octa-prewarm-tts
+  cancel-in-progress: false
+
+jobs:
+  prewarm-tts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Install Python dependencies
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: Run TTS Pre-Warm script
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TTS_ARCHIVE_CHANNEL_ID: ${{ secrets.TTS_ARCHIVE_CHANNEL_ID }}
+          MUSIC_ARCHIVE_CHANNEL_ID: ${{ secrets.MUSIC_ARCHIVE_CHANNEL_ID }}
+          FISH_AUDIO_API_KEYS: ${{ secrets.FISH_AUDIO_API_KEYS }}
+          FISH_AUDIO_MODEL: ${{ secrets.FISH_AUDIO_MODEL }}
+          FISH_VOICE_FEMALE: ${{ secrets.FISH_VOICE_FEMALE }}
+          FISH_VOICE_MALE: ${{ secrets.FISH_VOICE_MALE }}
+          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+          PREWARM_MAX_NEW: ${{ github.event.inputs.max_new || '40' }}
+          PREWARM_TOP_VOICES: ${{ github.event.inputs.top_voices || '4' }}
+          PREWARM_DELAY_SEC: "3.2"
+          PREWARM_DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: python prewarm_tts.py
