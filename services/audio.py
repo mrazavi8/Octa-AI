@@ -247,7 +247,7 @@ async def _fish_audio_tts(
     voice_id: str = "",
     latency: str | None = None,
     use_reference: bool = True,
-    read_timeout: float = 28.0,
+    read_timeout: float = 78.0,
 ) -> bytes:
     lat = _resolve_latency(latency)
     headers = {
