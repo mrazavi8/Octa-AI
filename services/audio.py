@@ -33,16 +33,18 @@ _fish_http_loop_id: int | None = None
 
 FISH_TTS_URL = "https://api.fish.audio/v1/tts"
 
-# مدیریت استخر اکانت‌های چرخشی Fish Audio
 FISH_QUOTA_COOLDOWN = 6 * 3600   # ۶ ساعت استراحت برای اتمام اعتبار یا خطای کلید
 FISH_RATE_COOLDOWN = 300         # ۵ دقیقه استراحت برای محدودیت نرخ درخواست (429)
 FISH_TEMP_COOLDOWN = 120         # ۲ دقیقه استراحت برای خطای موقت سرور
 MAX_READ_TIMEOUT_RETRIES = 2     # جلوگیری از قفل شدن چنددقیقه‌ای روی همه‌ی کلیدها
 
 _PERSIAN_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
-_TR_HEADER_RE = re.compile(r"^\s*(?:[\U0001F1E0-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]+\s*)?ترجمه\s*\([^)\n]{1,60}\)\s*\n+", re.UNICODE)
-_TR_NOTE_RE = re.compile(r"^\s*(?:[\U0001F1E0-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]+\s*)?متن\s+مبدأ\s+[^\n]{1,80}ترجمه\s+شد\.?\s*\n+", re.UNICODE)
+_LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_BIDI_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]+")
 _EMOJI_STRIP_RE = re.compile(r"[\U0001F1E0-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]+")
+_TR_HEADER_RE = re.compile(r"^\s*ترجمه\s*\([^)\n]{1,60}\)\s*:?\s*", re.UNICODE)
+_TR_NOTE_RE = re.compile(r"^\s*متن\s+مبدأ\s+[^\n]{1,80}ترجمه\s+شد\.?\s*", re.UNICODE)
 
 _fish_rr: int = 0
 _fish_cooldowns: dict[str, float] = {}
@@ -85,7 +87,6 @@ async def close_audio_http() -> None:
 
 
 def _get_ordered_fish_keys() -> list[tuple[int, str]]:
-    """انتخاب چرخشی (Round-Robin) اکانت‌های آماده Fish Audio"""
     global _fish_rr
     if not FISH_AUDIO_API_KEYS:
         return []
@@ -101,7 +102,6 @@ def _get_ordered_fish_keys() -> list[tuple[int, str]]:
 
 
 def get_tts_pool_status() -> str:
-    """نمایش وضعیت لحظه‌ای اکانت‌های Fish Audio برای دستور /debug"""
     if not FISH_AUDIO_API_KEYS:
         return "❌ هیچ کلیدی در FISH_AUDIO_API_KEYS تعریف نشده"
     now = time.monotonic()
@@ -120,18 +120,25 @@ def get_last_tts_error() -> str:
 
 
 def _clean_text_for_tts(text: str) -> str:
-    """پاک‌سازی نشانه‌های مارک‌داون، لینک‌ها، اموجی‌ها و هدر کارت ترجمه برای خوانش روان و بدون هنگ"""
+    """پاک‌سازی مارک‌داون، لینک، کاراکترهای نامرئی BiDi، اموجی‌ها و هدر کارت ترجمه"""
     cleaned = text or ""
-    cleaned = _TR_HEADER_RE.sub("", cleaned)
-    cleaned = _TR_NOTE_RE.sub("", cleaned)
+    cleaned = _BIDI_RE.sub("", cleaned)
     cleaned = re.sub(r"\[([^\]]+)\]\(https?://[^\s)]+\)", r"\1", cleaned)
     cleaned = re.sub(r"https?://\S+", "", cleaned)
     for ch in ("**", "###", "##", "`", "```"):
         cleaned = cleaned.replace(ch, "")
     cleaned = _EMOJI_STRIP_RE.sub(" ", cleaned)
+    cleaned = _TR_HEADER_RE.sub("", cleaned)
+    cleaned = _TR_NOTE_RE.sub("", cleaned)
     cleaned = re.sub(r"[ \t]+", " ", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()[:2000]
+
+
+def _is_predominantly_persian(clean_text: str) -> bool:
+    fa_cnt = len(_PERSIAN_CHAR_RE.findall(clean_text))
+    other_cnt = len(_CJK_CHAR_RE.findall(clean_text)) + len(_LATIN_CHAR_RE.findall(clean_text))
+    return fa_cnt > 0 and fa_cnt >= other_cnt
 
 
 def _pick_voice_id(gender: str) -> str:
@@ -140,10 +147,9 @@ def _pick_voice_id(gender: str) -> str:
     return FISH_VOICE_FEMALE or FISH_VOICE_MALE
 
 
-def _read_timeout_for_text(clean_text: str) -> float:
-    has_fa = bool(_PERSIAN_CHAR_RE.search(clean_text))
-    if not has_fa:
-        return 22.0 if len(clean_text) < 250 else 35.0
+def _read_timeout_for_text(clean_text: str, is_fa: bool) -> float:
+    if not is_fa:
+        return 20.0 if len(clean_text) < 250 else 32.0
     return 45.0 if len(clean_text) >= 300 else 28.0
 
 
@@ -153,12 +159,12 @@ def build_tts_cache_key(
     voice_id: str = "",
     latency: str | None = None,
 ) -> str:
-    """ساخت کلید یکتای کش بر اساس متن تمیزشده + مدل + فرمت + latency + شناسه گوینده"""
     clean = _clean_text_for_tts(text)
     if not clean:
         return ""
     norm = re.sub(r"\s+", " ", clean.replace("ي", "ی").replace("ك", "ک")).strip()
-    resolved_vid = (voice_id or "").strip() or _pick_voice_id(gender) or gender
+    has_cjk = bool(_CJK_CHAR_RE.search(clean))
+    resolved_vid = "default-cjk" if has_cjk else ((voice_id or "").strip() or _pick_voice_id(gender) or gender)
     lat = _resolve_latency(latency)
     seed = f"{FISH_AUDIO_MODEL}|mp3-{lat}|{resolved_vid}|{norm}"
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
@@ -295,15 +301,17 @@ async def generate_persian_voice(
     if latency is None:
         await ensure_tts_latency_loaded()
     lat = _resolve_latency(latency)
-    has_persian = bool(_PERSIAN_CHAR_RE.search(clean))
-    read_timeout = _read_timeout_for_text(clean)
+    has_cjk = bool(_CJK_CHAR_RE.search(clean))
+    is_fa = _is_predominantly_persian(clean)
+    read_timeout = _read_timeout_for_text(clean, is_fa=is_fa)
 
     errors: list[str] = []
     timeout_hits = 0
 
     for acc_num, api_key in ordered_keys:
-        # برای متن‌های غیرفارسی (مثل ترجمه چینی)، در تلاش دوم بدون reference_id فارسی ارسال کن تا هنگ نکند
-        use_ref = has_persian or timeout_hits == 0
+        # برای زبان‌های CJK (چینی/ژاپنی/کره‌ای) مستقیم صدای چندزبانه پیش‌فرض را بزن؛
+        # برای سایر متن‌های غیرفارسی در صورت تایم‌اوت اول، تلاش دوم بدون reference_id فارسی انجام شود
+        use_ref = (not has_cjk) and (is_fa or timeout_hits == 0)
         try:
             t0 = time.monotonic()
             mp3 = await _fish_audio_tts(
@@ -358,10 +366,10 @@ async def generate_persian_voice(
         except httpx.ReadTimeout:
             timeout_hits += 1
             mode_note = "ref" if use_ref else "default-voice"
-            err_msg = f"Acc#{acc_num} -> ReadTimeout ({read_timeout:.0f}s, {mode_note}, len={len(clean)})"
+            preview = clean[:30].replace("\n", " ")
+            err_msg = f"Acc#{acc_num} -> ReadTimeout ({read_timeout:.0f}s, {mode_note}, len={len(clean)}, txt={preview!r})"
             errors.append(err_msg)
-            logger.warning("Fish Audio %s | sample=%r", err_msg, clean[:40])
-            # در ReadTimeout یک متن خاص، کلید سالم را ۲ دقیقه مسدود نکن و بیش از ۲ بار تکرار نکن
+            logger.warning("Fish Audio %s", err_msg)
             if timeout_hits >= MAX_READ_TIMEOUT_RETRIES:
                 break
         except Exception as exc:
