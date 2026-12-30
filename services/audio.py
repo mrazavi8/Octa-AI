@@ -36,7 +36,14 @@ FISH_TTS_URL = "https://api.fish.audio/v1/tts"
 # مدیریت استخر اکانت‌های چرخشی Fish Audio
 FISH_QUOTA_COOLDOWN = 6 * 3600   # ۶ ساعت استراحت برای اتمام اعتبار یا خطای کلید
 FISH_RATE_COOLDOWN = 300         # ۵ دقیقه استراحت برای محدودیت نرخ درخواست (429)
-FISH_TEMP_COOLDOWN = 120         # ۲ دقیقه استراحت برای خطای موقت شبکه یا سرور
+FISH_TEMP_COOLDOWN = 120         # ۲ دقیقه استراحت برای خطای موقت سرور
+MAX_READ_TIMEOUT_RETRIES = 2     # جلوگیری از قفل شدن چنددقیقه‌ای روی همه‌ی کلیدها
+
+_PERSIAN_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
+_TR_HEADER_RE = re.compile(r"^\s*(?:[\U0001F1E0-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]+\s*)?ترجمه\s*\([^)\n]{1,60}\)\s*\n+", re.UNICODE)
+_TR_NOTE_RE = re.compile(r"^\s*(?:[\U0001F1E0-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]+\s*)?متن\s+مبدأ\s+[^\n]{1,80}ترجمه\s+شد\.?\s*\n+", re.UNICODE)
+_EMOJI_STRIP_RE = re.compile(r"[\U0001F1E0-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]+")
+
 _fish_rr: int = 0
 _fish_cooldowns: dict[str, float] = {}
 _last_tts_error: str = ""
@@ -59,7 +66,7 @@ def _get_fish_http() -> httpx.AsyncClient:
     loop_id = id(asyncio.get_running_loop())
     if _fish_http is None or _fish_http.is_closed or _fish_http_loop_id != loop_id:
         _fish_http = httpx.AsyncClient(
-            timeout=httpx.Timeout(60.0, connect=10.0),
+            timeout=httpx.Timeout(45.0, connect=8.0),
             limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
         )
         _fish_http_loop_id = loop_id
@@ -113,11 +120,15 @@ def get_last_tts_error() -> str:
 
 
 def _clean_text_for_tts(text: str) -> str:
-    """پاک‌سازی نشانه‌های مارک‌داون و لینک‌ها برای خوانش روان فارسی"""
-    cleaned = re.sub(r"\[([^\]]+)\]\(https?://[^\s)]+\)", r"\1", text)
+    """پاک‌سازی نشانه‌های مارک‌داون، لینک‌ها، اموجی‌ها و هدر کارت ترجمه برای خوانش روان و بدون هنگ"""
+    cleaned = text or ""
+    cleaned = _TR_HEADER_RE.sub("", cleaned)
+    cleaned = _TR_NOTE_RE.sub("", cleaned)
+    cleaned = re.sub(r"\[([^\]]+)\]\(https?://[^\s)]+\)", r"\1", cleaned)
     cleaned = re.sub(r"https?://\S+", "", cleaned)
     for ch in ("**", "###", "##", "`", "```"):
         cleaned = cleaned.replace(ch, "")
+    cleaned = _EMOJI_STRIP_RE.sub(" ", cleaned)
     cleaned = re.sub(r"[ \t]+", " ", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()[:2000]
@@ -127,6 +138,13 @@ def _pick_voice_id(gender: str) -> str:
     if gender == "male":
         return FISH_VOICE_MALE or FISH_VOICE_FEMALE
     return FISH_VOICE_FEMALE or FISH_VOICE_MALE
+
+
+def _read_timeout_for_text(clean_text: str) -> float:
+    has_fa = bool(_PERSIAN_CHAR_RE.search(clean_text))
+    if not has_fa:
+        return 22.0 if len(clean_text) < 250 else 35.0
+    return 45.0 if len(clean_text) >= 300 else 28.0
 
 
 def build_tts_cache_key(
@@ -221,6 +239,8 @@ async def _fish_audio_tts(
     gender: str,
     voice_id: str = "",
     latency: str | None = None,
+    use_reference: bool = True,
+    read_timeout: float = 28.0,
 ) -> bytes:
     lat = _resolve_latency(latency)
     headers = {
@@ -234,14 +254,16 @@ async def _fish_audio_tts(
         "mp3_bitrate": 128,
         "latency": lat,
     }
-    resolved_voice_id = (voice_id or "").strip() or _pick_voice_id(gender)
-    if resolved_voice_id:
-        payload["reference_id"] = resolved_voice_id
+    if use_reference:
+        resolved_voice_id = (voice_id or "").strip() or _pick_voice_id(gender)
+        if resolved_voice_id:
+            payload["reference_id"] = resolved_voice_id
 
     resp = await _get_fish_http().post(
         FISH_TTS_URL,
         headers=headers,
         json=payload,
+        timeout=httpx.Timeout(read=read_timeout, connect=8.0, write=10.0, pool=10.0),
     )
     if resp.status_code != 200:
         raise _FishAudioError(resp.status_code, resp.text[:240])
@@ -273,12 +295,26 @@ async def generate_persian_voice(
     if latency is None:
         await ensure_tts_latency_loaded()
     lat = _resolve_latency(latency)
+    has_persian = bool(_PERSIAN_CHAR_RE.search(clean))
+    read_timeout = _read_timeout_for_text(clean)
 
     errors: list[str] = []
+    timeout_hits = 0
+
     for acc_num, api_key in ordered_keys:
+        # برای متن‌های غیرفارسی (مثل ترجمه چینی)، در تلاش دوم بدون reference_id فارسی ارسال کن تا هنگ نکند
+        use_ref = has_persian or timeout_hits == 0
         try:
             t0 = time.monotonic()
-            mp3 = await _fish_audio_tts(api_key, clean, gender, voice_id=voice_id, latency=lat)
+            mp3 = await _fish_audio_tts(
+                api_key,
+                clean,
+                gender,
+                voice_id=voice_id,
+                latency=lat,
+                use_reference=use_ref,
+                read_timeout=read_timeout,
+            )
             api_s = time.monotonic() - t0
 
             t1 = time.monotonic()
@@ -287,22 +323,23 @@ async def generate_persian_voice(
 
             _fish_cooldowns.pop(api_key, None)
             _last_tts_error = ""
+            ref_tag = "" if use_ref else " | default-voice"
             timing = f"api:{api_s:.2f}s, ffmpeg:{conv_s:.2f}s"
             logger.info(
-                "TTS موفق با Fish Audio Acc#%d (%s | %s | %s)",
+                "TTS موفق با Fish Audio Acc#%d (%s | %s%s | %s)",
                 acc_num,
                 FISH_AUDIO_MODEL,
                 lat,
+                ref_tag,
                 timing,
             )
-            return ogg, f"Fish Audio #Acc{acc_num} ({FISH_AUDIO_MODEL} | {lat} | {timing})"
+            return ogg, f"Fish Audio #Acc{acc_num} ({FISH_AUDIO_MODEL} | {lat}{ref_tag} | {timing})"
         except _FishAudioError as exc:
             err_msg = f"Acc#{acc_num} -> {str(exc)[:180]}"
             errors.append(err_msg)
             logger.warning("Fish Audio %s", err_msg)
             low_detail = exc.detail.lower()
 
-            # اگر شناسه صدا، مدل یا مقدار latency اشتباه باشد، کلیدهای بعدی را بی‌جهت وارد استراحت نکن
             if exc.status_code == 404 or any(
                 w in low_detail for w in ("reference", "model not found", "invalid model", "latency")
             ):
@@ -318,6 +355,15 @@ async def generate_persian_voice(
                 _fish_cooldowns[api_key] = time.monotonic() + FISH_RATE_COOLDOWN
             else:
                 _fish_cooldowns[api_key] = time.monotonic() + FISH_TEMP_COOLDOWN
+        except httpx.ReadTimeout:
+            timeout_hits += 1
+            mode_note = "ref" if use_ref else "default-voice"
+            err_msg = f"Acc#{acc_num} -> ReadTimeout ({read_timeout:.0f}s, {mode_note}, len={len(clean)})"
+            errors.append(err_msg)
+            logger.warning("Fish Audio %s | sample=%r", err_msg, clean[:40])
+            # در ReadTimeout یک متن خاص، کلید سالم را ۲ دقیقه مسدود نکن و بیش از ۲ بار تکرار نکن
+            if timeout_hits >= MAX_READ_TIMEOUT_RETRIES:
+                break
         except Exception as exc:
             err_msg = f"Acc#{acc_num} -> {type(exc).__name__}: {str(exc)[:150]}"
             errors.append(err_msg)
