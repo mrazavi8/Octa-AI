@@ -10,16 +10,24 @@ from typing import Any
 import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
-from config import clean_env
+from config import clean_api_key_list, clean_env, safe_int
 
 logger = logging.getLogger(__name__)
 
 UPSTASH_URL = clean_env("UPSTASH_REDIS_REST_URL").rstrip("/")
 UPSTASH_TOKEN = clean_env("UPSTASH_REDIS_REST_TOKEN")
-NAVASAN_API_KEY = clean_env("NAVASAN_API_KEY")
-COINGECKO_DEMO_API_KEY = clean_env("COINGECKO_DEMO_API_KEY")
+
+# استخر چرخشی کلیدها (جداشده با کاما، سمی‌کالن یا خط جدید) — کاملاً سازگار با الگوی SERPER_API_KEYS
+NAVASAN_API_KEYS: list[str] = clean_api_key_list("NAVASAN_API_KEYS", "NAVASAN_API_KEY")
+COINGECKO_DEMO_API_KEYS: list[str] = clean_api_key_list("COINGECKO_DEMO_API_KEYS", "COINGECKO_DEMO_API_KEY")
+
+# فاصله حداقلی استعلام از نوسان (پیش‌فرض ۱ ساعت تا سهمیه کلیدهای رایگان هدر نرود)
+NAVASAN_MIN_REFRESH_SEC = safe_int("NAVASAN_MIN_REFRESH_SEC", 3600, min_val=300, max_val=86400)
+NAVASAN_COOLDOWN_SEC = 6 * 3600
+COINGECKO_COOLDOWN_SEC = 3600
 
 FX_SNAPSHOT_KEY = "octa:fx:snapshot"
+FX_NAVASAN_CACHE_KEY = "octa:fx:navasan_cache"
 FX_MANUAL_USD_KEY = "octa:fx:manual_usd"
 FX_RAM_TTL_SEC = 300.0       # ۵ دقیقه کش در RAM
 FX_REDIS_TTL_SEC = 600       # ۱۰ دقیقه کش زنده در Redis
@@ -27,6 +35,11 @@ FX_STALE_FALLBACK_SEC = 7 * 86400
 TROY_OZ_GRAMS = 31.1034768
 TEHRAN_TZ = datetime.timezone(datetime.timedelta(hours=3, minutes=30))
 
+# منابع رایگان و بدون کلید (سازگار با IP خارج Railway)
+TABLOO_TOMAN_URL = "https://raw.githubusercontent.com/hidevs/tabloo/main/data/latest-toman.json"
+TABLOO_POPULAR_URL = "https://raw.githubusercontent.com/hidevs/tabloo/main/data/popular.json"
+IRAN_MARKET_TOMAN_URL = "https://raw.githubusercontent.com/iran-market/iran-market.github.io/main/data/latest-toman.json"
+BAHA24_PRICE_URL = "https://baha24.com/api/v1/price"
 OPEN_ER_API_URL = "https://open.er-api.com/v6/latest/USD"
 GOLD_API_XAU_URL = "https://api.gold-api.com/price/XAU"
 GOLD_API_XAG_URL = "https://api.gold-api.com/price/XAG"
@@ -59,9 +72,7 @@ _CRYPTO_CG_MAP: dict[str, str] = {
     "tether": "USDT",
 }
 
-# برچسب فارسی نمایشی تمام دارایی‌ها
 ASSET_META: dict[str, tuple[str, str]] = {
-    # ارزهای فیات
     "TMN": ("🇮🇷", "تومان"),
     "IRR": ("🇮🇷", "ریال"),
     "USD": ("🇺🇸", "دلار آمریکا"),
@@ -80,7 +91,6 @@ ASSET_META: dict[str, tuple[str, str]] = {
     "QAR": ("🇶🇦", "ریال قطر"),
     "OMR": ("🇴🇲", "ریال عمان"),
     "IQD": ("🇮🇶", "دینار عراق"),
-    # طلا، نقره و سکه
     "GOLD18": ("🥇", "گرم طلای ۱۸ عیار"),
     "GOLD24": ("🥇", "گرم طلای ۲۴ عیار"),
     "MESGHAL": ("⚖️", "مثقال طلا"),
@@ -91,7 +101,6 @@ ASSET_META: dict[str, tuple[str, str]] = {
     "NIM": ("🪙", "نیم سکه"),
     "ROB": ("🪙", "ربع سکه"),
     "GERAMI": ("🪙", "سکه گرمی"),
-    # کریپتو
     "USDT": ("💵", "تتر (USDT)"),
     "BTC": ("₿", "بیت‌کوین (BTC)"),
     "ETH": ("💎", "اتریوم (ETH)"),
@@ -104,7 +113,6 @@ ASSET_META: dict[str, tuple[str, str]] = {
     "ADA": ("🔵", "کاردانو (ADA)"),
 }
 
-# دیکشنری نام‌های فارسی/انگلیسی/نمادها برای پارسر آزاد
 _ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
     "GOLD18": (
         "گرم طلای ۱۸ عیار", "گرم طلا ۱۸ عیار", "گرم طلای 18 عیار", "گرم طلا 18 عیار",
@@ -157,7 +165,6 @@ _ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
     "IRR": ("ریال ایران", "ریال", "irr", "rial"),
 }
 
-# فهرست مرتب‌شده بر اساس طول برای جلوگیری از تداخل (مثلاً «طلا 18» قبل از «طلا»)
 _SORTED_ALIASES: list[tuple[str, str]] = sorted(
     [(alias, code) for code, aliases in _ALIAS_GROUPS.items() for alias in aliases],
     key=lambda x: len(x[0]),
@@ -174,6 +181,15 @@ _cache_snapshot: dict[str, Any] | None = None
 _cache_ts: float = 0.0
 _fetch_lock: asyncio.Lock | None = None
 _fetch_lock_loop_id: int | None = None
+
+# وضعیت استخرهای کلید چرخشی
+_nav_rr: int = 0
+_nav_cooldowns: dict[str, float] = {}
+_nav_cached_data: dict[str, float] = {}
+_nav_cached_ts: float = 0.0
+
+_cg_rr: int = 0
+_cg_cooldowns: dict[str, float] = {}
 
 
 def _is_redis_configured() -> bool:
@@ -197,7 +213,7 @@ def _get_http() -> httpx.AsyncClient:
             timeout=httpx.Timeout(10.0, connect=5.0),
             follow_redirects=True,
             headers={"User-Agent": "Mozilla/5.0 (compatible; OctaAI/1.0)"},
-            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+            limits=httpx.Limits(max_keepalive_connections=12, max_connections=24),
         )
         _http_loop_id = loop_id
     return _http
@@ -247,10 +263,24 @@ async def _redis_cmd(*args: Any) -> tuple[bool, Any]:
     return False, None
 
 
+def _ordered_pool_keys(keys: list[str], cooldowns: dict[str, float], rr_val: int) -> tuple[list[str], int]:
+    if not keys:
+        return [], rr_val
+    now = time.monotonic()
+    n = len(keys)
+    start = rr_val % n
+    next_rr = (rr_val + 1) % n
+    ready = [keys[(start + i) % n] for i in range(n) if cooldowns.get(keys[(start + i) % n], 0.0) <= now]
+    return ready, next_rr
+
+
 def get_currency_status() -> str:
-    src = "Navasan + Global" if NAVASAN_API_KEY else "Wallex/Manual + Global (Keyless)"
-    cg = " + CoinGecko Key" if COINGECKO_DEMO_API_KEY else ""
-    return f"✅ فعال [{src}{cg}]"
+    now = time.monotonic()
+    nav_ready = sum(1 for k in NAVASAN_API_KEYS if _nav_cooldowns.get(k, 0.0) <= now)
+    cg_ready = sum(1 for k in COINGECKO_DEMO_API_KEYS if _cg_cooldowns.get(k, 0.0) <= now)
+    nav_txt = f"Navasan {nav_ready}/{len(NAVASAN_API_KEYS)}" if NAVASAN_API_KEYS else "Navasan ⚪"
+    cg_txt = f"CG {cg_ready}/{len(COINGECKO_DEMO_API_KEYS)}" if COINGECKO_DEMO_API_KEYS else "CG ⚪"
+    return f"✅ فعال [Tabloo+IranMarket+Baha24+Wallex+Binance | {nav_txt} | {cg_txt}]"
 
 
 def _safe_float(val: Any) -> float:
@@ -293,7 +323,7 @@ async def set_manual_usd_toman(value_toman: float) -> bool:
     if val < 1000:
         return False
     ok, _ = await _redis_cmd("SET", FX_MANUAL_USD_KEY, str(int(round(val))))
-    _cache_ts = 0.0  # بازخوانی فوری اسنپ‌شات
+    _cache_ts = 0.0
     return ok
 
 
@@ -305,10 +335,190 @@ async def clear_manual_usd_toman() -> bool:
 
 
 # ==============================================================================
-# ۱. دریافت موازی نرخ‌ها از منابع پایدار (سازگار با IP خارج Railway)
+# ۱. استعلام لایه‌های رایگان و استخر کلیدهای چرخشی
 # ==============================================================================
+async def _fetch_navasan_pool() -> dict[str, float]:
+    """استعلام چرخشی از استخر کلیدهای Navasan با کش اختصاصی برای حفظ سهمیه کلیدهای رایگان."""
+    global _nav_rr, _nav_cached_data, _nav_cached_ts
+    if not NAVASAN_API_KEYS:
+        return {}
+
+    now_wall = time.time()
+    if _nav_cached_data and (now_wall - _nav_cached_ts) < NAVASAN_MIN_REFRESH_SEC:
+        return dict(_nav_cached_data)
+
+    if not _nav_cached_data and _is_redis_configured():
+        ok, raw = await _redis_cmd("GET", FX_NAVASAN_CACHE_KEY)
+        if ok and isinstance(raw, str) and raw.strip():
+            try:
+                saved = json.loads(raw)
+                if isinstance(saved, dict) and isinstance(saved.get("data"), dict):
+                    _nav_cached_data = saved["data"]
+                    _nav_cached_ts = float(saved.get("ts") or 0.0)
+                    if (now_wall - _nav_cached_ts) < NAVASAN_MIN_REFRESH_SEC:
+                        return dict(_nav_cached_data)
+            except Exception:
+                pass
+
+    keys, _nav_rr = _ordered_pool_keys(NAVASAN_API_KEYS, _nav_cooldowns, _nav_rr)
+    if not keys:
+        return dict(_nav_cached_data)
+
+    key_map = {
+        "USD": ("usd_sell", "usd_buy", "usd"),
+        "EUR": ("eur", "eur_hav"),
+        "GBP": ("gbp", "gbp_hav"),
+        "AED": ("aed_sell", "dirham_dubai", "aed"),
+        "TRY": ("try",),
+        "USDT": ("usdt",),
+        "GOLD18": ("18ayar",),
+        "MESGHAL": ("abshodeh",),
+        "EMAMI": ("sekkeh",),
+        "BAHAR": ("bahar",),
+        "NIM": ("nim",),
+        "ROB": ("rob",),
+        "GERAMI": ("gerami",),
+    }
+
+    for api_key in keys:
+        try:
+            resp = await _get_http().get(
+                "https://api.navasan.tech/latest/",
+                params={"api_key": api_key},
+                timeout=9.0,
+            )
+            if resp.status_code in (401, 402, 403, 429):
+                _nav_cooldowns[api_key] = time.monotonic() + NAVASAN_COOLDOWN_SEC
+                continue
+            if resp.status_code != 200:
+                continue
+            data = resp.json()
+            if not isinstance(data, dict) or data.get("error"):
+                if "limit" in str((data or {}).get("error") or "").lower():
+                    _nav_cooldowns[api_key] = time.monotonic() + NAVASAN_COOLDOWN_SEC
+                continue
+            out: dict[str, float] = {}
+            for code, candidates in key_map.items():
+                for k in candidates:
+                    v = _safe_float(data.get(k))
+                    if v > 0:
+                        out[code] = v
+                        break
+            if out.get("USD", 0) >= 1000:
+                _nav_cached_data = out
+                _nav_cached_ts = time.time()
+                if _is_redis_configured():
+                    await _redis_cmd(
+                        "SET",
+                        FX_NAVASAN_CACHE_KEY,
+                        json.dumps({"ts": _nav_cached_ts, "data": out}, separators=(",", ":")),
+                        "EX",
+                        max(NAVASAN_MIN_REFRESH_SEC * 2, 7200),
+                    )
+                return dict(out)
+        except Exception as exc:
+            logger.debug("Navasan pool key failed: %s", exc)
+    return dict(_nav_cached_data)
+
+
+async def _fetch_tgju_github_json(url: str) -> dict[str, float]:
+    """
+    خواندن فایل‌های JSON عمومی و بدون کلید hidevs/tabloo و iran-market.github.io (منبع TGJU، آپدیت هر ۳۰ دقیقه).
+    واحد هر رکورد دقیقاً از فیلد currency خوانده می‌شود (IRT = تومان، IRR = ریال ÷ ۱۰).
+    """
+    sym_map = {
+        "USD_IRR_FREE": "USD",
+        "EUR_IRR_FREE": "EUR",
+        "GBP_IRR_FREE": "GBP",
+        "AED_IRR_FREE": "AED",
+        "TRY_IRR_FREE": "TRY",
+        "CAD_IRR_FREE": "CAD",
+        "CHF_IRR_FREE": "CHF",
+        "CNY_IRR_FREE": "CNY",
+        "USDT_IRR": "USDT",
+        "GOLD_18K_IRR": "GOLD18",
+        "GOLD_24K_IRR": "GOLD24",
+        "GOLD_MESGHAL_IRR": "MESGHAL",
+        "COIN_EMAMI_IRR": "EMAMI",
+        "COIN_BAHAR_IRR": "BAHAR",
+        "COIN_NIM_IRR": "NIM",
+        "COIN_ROB_IRR": "ROB",
+        "COIN_GERAMI_IRR": "GERAMI",
+    }
+    try:
+        resp = await _get_http().get(url, timeout=8.0)
+        if resp.status_code != 200:
+            return {}
+        payload = resp.json()
+        rows = payload.get("data") if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
+        if not isinstance(rows, list):
+            return {}
+
+        out: dict[str, float] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            sym = str(row.get("symbol") or "").strip().upper()
+            code = sym_map.get(sym)
+            if not code:
+                continue
+            cur = str(row.get("currency") or "").strip().upper()
+            price = _safe_float(row.get("price"))
+            if price <= 0:
+                continue
+            if cur == "IRR":
+                price = price / 10.0
+            elif cur != "IRT":
+                continue
+            out[code] = price
+        return out if out.get("USD", 0) >= 1000 else {}
+    except Exception as exc:
+        logger.debug("TGJU static JSON fetch failed (%s): %s", url[:55], exc)
+        return {}
+
+
+async def _fetch_baha24_rates() -> dict[str, float]:
+    """پشتیبان رایگان و بدون کلید نرخ‌های بازار ایران از baha24.com."""
+    try:
+        resp = await _get_http().get(BAHA24_PRICE_URL, timeout=7.5)
+        if resp.status_code != 200:
+            return {}
+        data = resp.json()
+        items = data if isinstance(data, list) else (data.get("data") or data.get("prices") or [] if isinstance(data, dict) else [])
+        if not isinstance(items, list):
+            return {}
+
+        sym_map = {
+            "USD": "USD", "USDOLLAR": "USD", "DOLLAR": "USD",
+            "EUR": "EUR", "GBP": "GBP", "AED": "AED", "TRY": "TRY",
+            "CAD": "CAD", "CHF": "CHF", "CNY": "CNY", "USDT": "USDT",
+            "GOLD18": "GOLD18", "GERAM18": "GOLD18", "IR_GOLD_18K": "GOLD18", "18AYAR": "GOLD18",
+            "MESGHAL": "MESGHAL", "ABSHODEH": "MESGHAL",
+            "EMAMI": "EMAMI", "SEKKEH": "EMAMI", "COIN_EMAMI": "EMAMI",
+            "BAHAR": "BAHAR", "NIM": "NIM", "ROB": "ROB", "GERAMI": "GERAMI",
+        }
+        out: dict[str, float] = {}
+        for row in items:
+            if not isinstance(row, dict):
+                continue
+            sym = str(row.get("symbol") or row.get("code") or row.get("slug") or "").strip().upper()
+            code = sym_map.get(sym)
+            if not code:
+                continue
+            price = _safe_float(row.get("sell") or row.get("price") or row.get("value"))
+            if price > 0:
+                out[code] = price
+        # اعتبارسنجی محدوده منطقی تومان برای جلوگیری از تداخل احتمالی با ریال
+        usd_v = out.get("USD", 0)
+        if usd_v < 10_000 or usd_v > 5_000_000:
+            return {}
+        return out
+    except Exception as exc:
+        logger.debug("Baha24 fetch failed: %s", exc)
+        return {}
+
+
 async def _fetch_open_er_api() -> dict[str, float]:
-    """نرخ کراس ارزهای جهانی نسبت به USD (رایگان و بدون کلید)."""
     try:
         resp = await _get_http().get(OPEN_ER_API_URL, timeout=8.0)
         if resp.status_code != 200:
@@ -328,7 +538,6 @@ async def _fetch_open_er_api() -> dict[str, float]:
 
 
 async def _fetch_gold_api_ounces() -> tuple[float, float]:
-    """دریافت لحظه‌ای اونس جهانی طلا (XAU) و نقره (XAG) به دلار."""
     async def _one(url: str) -> float:
         try:
             r = await _get_http().get(url, timeout=7.0)
@@ -343,7 +552,6 @@ async def _fetch_gold_api_ounces() -> tuple[float, float]:
 
 
 async def _fetch_crypto_binance() -> dict[str, dict[str, float]]:
-    """دریافت لحظه‌ای قیمت و درصد تغییر ۲۴ ساعته رمزارزها از Binance Vision (بدون کلید)."""
     try:
         symbols = json.dumps(list(_CRYPTO_BINANCE_MAP.values()), separators=(",", ":"))
         resp = await _get_http().get(BINANCE_TICKER_URL, params={"symbols": symbols}, timeout=7.5)
@@ -372,43 +580,49 @@ async def _fetch_crypto_binance() -> dict[str, dict[str, float]]:
         return {}
 
 
-async def _fetch_crypto_coingecko() -> dict[str, dict[str, float]]:
-    """پشتیبان رمزارزها از CoinGecko (پشتیبانی از کلید رایگان Demo در صورت تنظیم)."""
-    try:
-        headers: dict[str, str] = {}
-        if COINGECKO_DEMO_API_KEY:
-            headers["x-cg-demo-api-key"] = COINGECKO_DEMO_API_KEY
-        params = {
-            "ids": ",".join(_CRYPTO_CG_MAP.keys()),
-            "vs_currencies": "usd",
-            "include_24hr_change": "true",
-        }
-        resp = await _get_http().get(COINGECKO_PRICE_URL, params=params, headers=headers, timeout=8.0)
-        if resp.status_code != 200:
-            return {}
-        data = resp.json()
-        if not isinstance(data, dict):
-            return {}
-        out: dict[str, dict[str, float]] = {}
-        for cg_id, code in _CRYPTO_CG_MAP.items():
-            node = data.get(cg_id)
-            if not isinstance(node, dict):
+async def _fetch_crypto_coingecko_pool() -> dict[str, dict[str, float]]:
+    """پشتیبان رمزارزها با استخر چرخشی COINGECKO_DEMO_API_KEYS (یا حالت بدون کلید)."""
+    global _cg_rr
+    ready_keys, _cg_rr = _ordered_pool_keys(COINGECKO_DEMO_API_KEYS, _cg_cooldowns, _cg_rr)
+    attempts: list[str] = ready_keys or [""]
+    params = {
+        "ids": ",".join(_CRYPTO_CG_MAP.keys()),
+        "vs_currencies": "usd",
+        "include_24hr_change": "true",
+    }
+    for api_key in attempts:
+        try:
+            headers = {"x-cg-demo-api-key": api_key} if api_key else {}
+            resp = await _get_http().get(COINGECKO_PRICE_URL, params=params, headers=headers, timeout=8.0)
+            if resp.status_code in (401, 403, 429):
+                if api_key:
+                    _cg_cooldowns[api_key] = time.monotonic() + COINGECKO_COOLDOWN_SEC
                 continue
-            p = _safe_float(node.get("usd"))
-            if p > 0:
-                try:
-                    chg = float(node.get("usd_24h_change") or 0.0)
-                except (TypeError, ValueError):
-                    chg = 0.0
-                out[code] = {"usd": p, "chg": chg}
-        return out
-    except Exception as exc:
-        logger.debug("CoinGecko fetch failed: %s", exc)
-        return {}
+            if resp.status_code != 200:
+                continue
+            data = resp.json()
+            if not isinstance(data, dict):
+                continue
+            out: dict[str, dict[str, float]] = {}
+            for cg_id, code in _CRYPTO_CG_MAP.items():
+                node = data.get(cg_id)
+                if not isinstance(node, dict):
+                    continue
+                p = _safe_float(node.get("usd"))
+                if p > 0:
+                    try:
+                        chg = float(node.get("usd_24h_change") or 0.0)
+                    except (TypeError, ValueError):
+                        chg = 0.0
+                    out[code] = {"usd": p, "chg": chg}
+            if out:
+                return out
+        except Exception as exc:
+            logger.debug("CoinGecko pool fetch failed: %s", exc)
+    return {}
 
 
 async def _fetch_wallex_usdt_toman() -> float:
-    """دریافت نرخ تتر به تومان از Wallex (پشتیبان رایگان بدون کلید)."""
     try:
         resp = await _get_http().get(WALLEX_MARKETS_URL, timeout=8.0)
         if resp.status_code != 200:
@@ -431,52 +645,20 @@ async def _fetch_wallex_usdt_toman() -> float:
         return 0.0
 
 
-async def _fetch_navasan_tehran() -> dict[str, float]:
-    """دریافت نرخ واقعی بازار آزاد تهران از Navasan (در صورت تنظیم NAVASAN_API_KEY)."""
-    if not NAVASAN_API_KEY:
-        return {}
-    try:
-        resp = await _get_http().get(
-            "https://api.navasan.tech/latest/",
-            params={"api_key": NAVASAN_API_KEY},
-            timeout=9.0,
-        )
-        if resp.status_code != 200:
-            return {}
-        data = resp.json()
-        if not isinstance(data, dict):
-            return {}
-        key_map = {
-            "USD": ("usd_sell", "usd_buy", "usd"),
-            "EUR": ("eur", "eur_hav"),
-            "GBP": ("gbp", "gbp_hav"),
-            "AED": ("aed_sell", "dirham_dubai", "aed"),
-            "TRY": ("try",),
-            "USDT": ("usdt",),
-            "GOLD18": ("18ayar",),
-            "MESGHAL": ("abshodeh",),
-            "EMAMI": ("sekkeh",),
-            "BAHAR": ("bahar",),
-            "NIM": ("nim",),
-            "ROB": ("rob",),
-            "GERAMI": ("gerami",),
-        }
-        out: dict[str, float] = {}
-        for code, candidates in key_map.items():
-            for k in candidates:
-                v = _safe_float(data.get(k))
-                if v > 0:
-                    out[code] = v
-                    break
-        return out
-    except Exception as exc:
-        logger.debug("Navasan fetch failed: %s", exc)
-        return {}
-
-
 async def _build_live_snapshot(prev_snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
-    nav_data, er_rates, (xau_usd, xag_usd), bin_crypto, wallex_usdt, manual_usd = await asyncio.gather(
-        _fetch_navasan_tehran(),
+    (
+        nav_data,
+        tabloo_data,
+        baha_data,
+        er_rates,
+        (xau_usd, xag_usd),
+        bin_crypto,
+        wallex_usdt,
+        manual_usd,
+    ) = await asyncio.gather(
+        _fetch_navasan_pool(),
+        _fetch_tgju_github_json(TABLOO_TOMAN_URL),
+        _fetch_baha24_rates(),
         _fetch_open_er_api(),
         _fetch_gold_api_ounces(),
         _fetch_crypto_binance(),
@@ -484,31 +666,50 @@ async def _build_live_snapshot(prev_snapshot: dict[str, Any] | None = None) -> d
         get_manual_usd_toman(),
     )
 
+    # پشتیبان دوم فایل‌های استاتیک TGJU (فقط اگر tabloo خالی بود)
+    im_data: dict[str, float] = {}
+    if not tabloo_data:
+        im_data = await _fetch_tgju_github_json(IRAN_MARKET_TOMAN_URL)
+        if not im_data:
+            im_data = await _fetch_tgju_github_json(TABLOO_POPULAR_URL)
+
+    # ادغام اولویت‌دار بازار آزاد ایران: Navasan -> Tabloo/IranMarket -> Baha24
+    ir_market: dict[str, float] = {}
+    usd_source = ""
+    if nav_data.get("USD", 0) >= 1000:
+        usd_source = "navasan"
+    elif tabloo_data.get("USD", 0) >= 1000:
+        usd_source = "tabloo"
+    elif im_data.get("USD", 0) >= 1000:
+        usd_source = "iran_market"
+    elif baha_data.get("USD", 0) >= 1000:
+        usd_source = "baha24"
+
+    for layer in (baha_data, im_data, tabloo_data, nav_data):
+        for k, v in layer.items():
+            if v > 0:
+                ir_market[k] = v
+
     crypto = dict(bin_crypto)
     if len(crypto) < 5:
-        cg_crypto = await _fetch_crypto_coingecko()
+        cg_crypto = await _fetch_crypto_coingecko_pool()
         for k, v in cg_crypto.items():
             crypto.setdefault(k, v)
     if "USDT" not in crypto:
         crypto["USDT"] = {"usd": 1.0, "chg": 0.0}
 
-    # تعیین نرخ پایه دلار به تومان (اولویت: Navasan -> Wallex USDT -> نرخ دستی ادمین -> آخرین اسنپ‌شات معتبر)
-    usd_tmn = 0.0
-    usd_source = ""
-    if nav_data.get("USD", 0) >= 1000:
-        usd_tmn = nav_data["USD"]
-        usd_source = "navasan"
-    elif wallex_usdt >= 1000:
-        usd_tmn = wallex_usdt
-        usd_source = "wallex"
-    elif manual_usd >= 1000:
-        usd_tmn = manual_usd
-        usd_source = "manual"
-    elif prev_snapshot and _safe_float((prev_snapshot.get("tmn") or {}).get("USD")) >= 1000:
-        usd_tmn = _safe_float(prev_snapshot["tmn"]["USD"])
-        usd_source = "stale_cache"
+    usd_tmn = ir_market.get("USD", 0.0)
+    if usd_tmn < 1000:
+        if wallex_usdt >= 1000:
+            usd_tmn = wallex_usdt
+            usd_source = "wallex"
+        elif manual_usd >= 1000:
+            usd_tmn = manual_usd
+            usd_source = "manual"
+        elif prev_snapshot and _safe_float((prev_snapshot.get("tmn") or {}).get("USD")) >= 1000:
+            usd_tmn = _safe_float(prev_snapshot["tmn"]["USD"])
+            usd_source = "stale_cache"
 
-    # اگر اونس جهانی موقتاً در دسترس نبود، از اسنپ‌شات قبلی پر کن
     if xau_usd <= 0 and prev_snapshot:
         xau_usd = _safe_float(prev_snapshot.get("xau_usd"))
     if xag_usd <= 0 and prev_snapshot:
@@ -517,43 +718,40 @@ async def _build_live_snapshot(prev_snapshot: dict[str, Any] | None = None) -> d
     tmn: dict[str, float] = {"TMN": 1.0, "IRR": 0.1}
     if usd_tmn > 0:
         tmn["USD"] = usd_tmn
-        tmn["USDT"] = nav_data.get("USDT") or (wallex_usdt if wallex_usdt >= 1000 else usd_tmn)
+        tmn["USDT"] = ir_market.get("USDT") or (wallex_usdt if wallex_usdt >= 1000 else usd_tmn)
 
-        # نرخ سایر ارزهای فیات
         for code, per_usd in er_rates.items():
             if code == "USD":
                 continue
-            if code in nav_data and nav_data[code] > 0:
-                tmn[code] = nav_data[code]
+            if ir_market.get(code, 0) > 0:
+                tmn[code] = ir_market[code]
             elif per_usd > 0:
                 tmn[code] = usd_tmn / per_usd
-        for code in ("EUR", "GBP", "AED", "TRY"):
-            if code in nav_data and nav_data[code] > 0:
-                tmn[code] = nav_data[code]
+        for code in ("EUR", "GBP", "AED", "TRY", "CAD", "CHF", "CNY"):
+            if ir_market.get(code, 0) > 0:
+                tmn[code] = ir_market[code]
 
-        # طلا و سکه: بازار آزاد تهران (Navasan) یا محاسبه ریاضی دقیق ارزش ذاتی از روی اونس جهانی
         if xau_usd > 0:
             gram_24_intrinsic = (xau_usd / TROY_OZ_GRAMS) * usd_tmn
             gram_18_intrinsic = gram_24_intrinsic * 0.75
-            tmn["XAU"] = xau_usd * usd_tmn
-            tmn["GOLD24"] = gram_24_intrinsic
-            tmn["GOLD18"] = nav_data.get("GOLD18") or gram_18_intrinsic
-            tmn["MESGHAL"] = nav_data.get("MESGHAL") or (gram_18_intrinsic * 4.3318)
             full_intrinsic = (xau_usd / TROY_OZ_GRAMS) * 8.133 * 0.900 * usd_tmn
-            tmn["EMAMI"] = nav_data.get("EMAMI") or full_intrinsic
-            tmn["BAHAR"] = nav_data.get("BAHAR") or full_intrinsic
-            tmn["NIM"] = nav_data.get("NIM") or (full_intrinsic / 2.0)
-            tmn["ROB"] = nav_data.get("ROB") or (full_intrinsic / 4.0)
-            tmn["GERAMI"] = nav_data.get("GERAMI") or ((xau_usd / TROY_OZ_GRAMS) * 1.01 * 0.900 * usd_tmn)
+            tmn["XAU"] = xau_usd * usd_tmn
+            tmn["GOLD24"] = ir_market.get("GOLD24") or gram_24_intrinsic
+            tmn["GOLD18"] = ir_market.get("GOLD18") or gram_18_intrinsic
+            tmn["MESGHAL"] = ir_market.get("MESGHAL") or (gram_18_intrinsic * 4.3318)
+            tmn["EMAMI"] = ir_market.get("EMAMI") or full_intrinsic
+            tmn["BAHAR"] = ir_market.get("BAHAR") or full_intrinsic
+            tmn["NIM"] = ir_market.get("NIM") or (full_intrinsic / 2.0)
+            tmn["ROB"] = ir_market.get("ROB") or (full_intrinsic / 4.0)
+            tmn["GERAMI"] = ir_market.get("GERAMI") or ((xau_usd / TROY_OZ_GRAMS) * 1.01 * 0.900 * usd_tmn)
         else:
-            for k in ("GOLD18", "MESGHAL", "EMAMI", "BAHAR", "NIM", "ROB", "GERAMI"):
-                if nav_data.get(k, 0) > 0:
-                    tmn[k] = nav_data[k]
+            for k in ("GOLD18", "GOLD24", "MESGHAL", "EMAMI", "BAHAR", "NIM", "ROB", "GERAMI"):
+                if ir_market.get(k, 0) > 0:
+                    tmn[k] = ir_market[k]
 
         if xag_usd > 0:
             tmn["XAG"] = xag_usd * usd_tmn
 
-        # رمزارزها به تومان
         for code, info in crypto.items():
             if code == "USDT":
                 continue
@@ -561,7 +759,7 @@ async def _build_live_snapshot(prev_snapshot: dict[str, Any] | None = None) -> d
             if p_usd > 0:
                 tmn[code] = p_usd * tmn["USDT"]
 
-    gold_mode = "market" if (nav_data.get("EMAMI", 0) > 0 and nav_data.get("GOLD18", 0) > 0) else "intrinsic"
+    gold_mode = "market" if (ir_market.get("EMAMI", 0) > 0 and ir_market.get("GOLD18", 0) > 0) else "intrinsic"
 
     return {
         "updated_at": int(time.time()),
@@ -616,7 +814,6 @@ async def get_market_snapshot(force_refresh: bool = False) -> dict[str, Any]:
                 )
             return snap
 
-        # اگر هیچ منبع دلاری در دسترس نبود، نرخ‌های دلاری (کریپتو و اونس) را همچنان برگردان
         if prev:
             merged = dict(prev)
             if snap.get("crypto"):
@@ -679,6 +876,9 @@ def _source_badge(snapshot: dict[str, Any]) -> str:
     clk = _tehran_clock_from_ts(snapshot.get("updated_at") or time.time())
     labels = {
         "navasan": "بازار آزاد تهران (Navasan)",
+        "tabloo": "بازار آزاد تهران (TGJU / Tabloo)",
+        "iran_market": "بازار آزاد تهران (TGJU / IranMarket)",
+        "baha24": "بازار آزاد ایران (Baha24)",
         "wallex": "معادل تتر لحظه‌ای (Wallex)",
         "manual": "نرخ پایه دستی مدیر",
         "stale_cache": "آخرین نرخ ذخیره‌شده",
@@ -775,11 +975,10 @@ def render_market_view(
             chg = float(info.get("chg") or 0.0)
             p_tmn = _safe_float(tmn.get(code))
             tmn_part = f"\n   └ {_fmt_tmn_or_irr(p_tmn, u_norm)}" if p_tmn > 0 else ""
-            usd_part = "" if code == "USDT" else f"{_fmt_usd(p_usd)}  {_fmt_chg(chg)}"
             if code == "USDT":
                 lines.append(f"{em} <b>{name}:</b> {_fmt_tmn_or_irr(p_tmn, u_norm) if p_tmn > 0 else '$1.00'}")
             else:
-                lines.append(f"{em} <b>{name}:</b> {usd_part}{tmn_part}")
+                lines.append(f"{em} <b>{name}:</b> {_fmt_usd(p_usd)}  {_fmt_chg(chg)}{tmn_part}")
 
     else:
         lines.append("🧮 <b>مبدل هوشمند ارز، طلا، سکه و کریپتو</b>\n")
@@ -820,7 +1019,6 @@ def _alias_matches_at(text: str, alias: str) -> re.Match[str] | None:
 
 
 def _extract_amount(masked_text: str) -> float:
-    # تشخیص اعداد اعشاری با نقطه یا اسلش (مثل 2.5 یا 2/5) + هزارگان کاما
     m = re.search(r"(\d[\d,]*(?:[./]\d+)?)", masked_text)
     if not m:
         return 1.0
@@ -832,7 +1030,6 @@ def _extract_amount(masked_text: str) -> float:
     if val <= 0:
         return 1.0
 
-    # ضرب‌کننده‌های رایج فارسی/انگلیسی
     tail = masked_text[m.end() : m.end() + 18]
     if re.search(r"^\s*(?:میلیارد|ملیارد|billion|(?<![a-z])b(?![a-z]))", tail):
         val *= 1_000_000_000
@@ -844,15 +1041,10 @@ def _extract_amount(masked_text: str) -> float:
 
 
 def parse_currency_query(raw_text: str) -> tuple[float, str, str] | None:
-    """
-    تشخیص و استخراج (مقدار، دارایی مبدأ، دارایی مقصد) از متن آزاد فارسی یا انگلیسی.
-    در صورت نبود نام ارز/طلا/سکه/کریپتو، None برمی‌گرداند.
-    """
     norm = _normalize_query_text(raw_text)
     if not norm or len(norm) > 120:
         return None
 
-    # پیدا کردن تمام نام‌های ارز به ترتیب موقعیت در متن با ماسک‌کردن بخش‌های منطبق‌شده
     masked = norm
     hits: list[tuple[int, str]] = []
     for alias, code in _SORTED_ALIASES:
@@ -868,7 +1060,6 @@ def parse_currency_query(raw_text: str) -> tuple[float, str, str] | None:
         return None
 
     hits.sort(key=lambda x: x[0])
-    # حذف تکرارهای پشت‌سرهم همان ارز (مثلاً «قیمت دلار آمریکا»)
     ordered_codes: list[str] = []
     for _, code in hits:
         if not ordered_codes or ordered_codes[-1] != code:
@@ -894,7 +1085,6 @@ def convert_asset_text(
 
     amount, src, dst = parsed
     u_norm = "irr" if unit == "irr" else "tmn"
-    # اگر کاربر فقط یک ارز داد (مثلاً «100 دلار»)، واحد نمایش فعال خودش اعمال می‌شود
     if dst == "TMN" and u_norm == "irr" and "توم" not in raw_text:
         dst = "IRR"
 
@@ -903,9 +1093,7 @@ def convert_asset_text(
     er = snapshot.get("er_rates") or {}
 
     def _to_usd(code: str) -> float:
-        if code == "USD":
-            return 1.0
-        if code == "USDT":
+        if code in ("USD", "USDT"):
             return 1.0
         if code in crypto and _safe_float(crypto[code].get("usd")) > 0:
             return _safe_float(crypto[code]["usd"])
@@ -947,13 +1135,12 @@ def convert_asset_text(
         rate_str = f"{_fmt_qty(unit_rate)} {d_name}"
 
     lines = [
-        f"💱 <b>نتیجه تبدیل لحظه‌ای</b>\n",
+        "💱 <b>نتیجه تبدیل لحظه‌ای</b>\n",
         f"{s_em} <b>{_fmt_qty(amount)} {html.escape(s_name)}</b>",
         f"🟰  <b>{html.escape(res_str)}</b> {d_em}\n",
         f"• نرخ پایه: <code>1 {s_name} = {rate_str}</code>",
     ]
 
-    # نمایش معادل دلاری به‌عنوان کمک‌اطلاعات برای کریپتو، طلا یا تبدیل به تومان
     su = _to_usd(src)
     if su > 0 and dst in ("TMN", "IRR") and src not in ("USD", "USDT"):
         lines.append(f"• معادل جهانی: <code>{_fmt_usd(amount * su)}</code>")
