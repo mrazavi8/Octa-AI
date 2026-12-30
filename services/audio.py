@@ -109,8 +109,9 @@ def get_tts_pool_status() -> str:
     cooling = len(FISH_AUDIO_API_KEYS) - ready
     lat = _resolve_latency()
     voice_info = "صدای فارسی اختصاصی" if (FISH_VOICE_FEMALE or FISH_VOICE_MALE) else "صدای پیش‌فرض"
+    lat_note = "no-latency" if FISH_AUDIO_MODEL.lower() == "s3-pro-free" else lat
     return (
-        f"✅ Fish Audio [{FISH_AUDIO_MODEL} | mp3 | {lat} | {voice_info}] "
+        f"✅ Fish Audio [{FISH_AUDIO_MODEL} | mp3 | {lat_note} | {voice_info}] "
         f"({ready} اکانت آماده | ⏳ {cooling} در استراحت | کل: {len(FISH_AUDIO_API_KEYS)})"
     )
 
@@ -258,8 +259,11 @@ async def _fish_audio_tts(
         "text": text,
         "format": "mp3",
         "mp3_bitrate": 128,
-        "latency": lat,
     }
+    # طبق مستندات مدل‌کارت S3 Pro، روی مدل s3-pro-free فیلد latency نباید ارسال شود
+    if FISH_AUDIO_MODEL.lower() != "s3-pro-free":
+        payload["latency"] = lat
+
     if use_reference:
         resolved_voice_id = (voice_id or "").strip() or _pick_voice_id(gender)
         if resolved_voice_id:
@@ -309,8 +313,6 @@ async def generate_persian_voice(
     timeout_hits = 0
 
     for acc_num, api_key in ordered_keys:
-        # برای زبان‌های CJK (چینی/ژاپنی/کره‌ای) مستقیم صدای چندزبانه پیش‌فرض را بزن؛
-        # برای سایر متن‌های غیرفارسی در صورت تایم‌اوت اول، تلاش دوم بدون reference_id فارسی انجام شود
         use_ref = (not has_cjk) and (is_fa or timeout_hits == 0)
         try:
             t0 = time.monotonic()
@@ -370,6 +372,8 @@ async def generate_persian_voice(
             err_msg = f"Acc#{acc_num} -> ReadTimeout ({read_timeout:.0f}s, {mode_note}, len={len(clean)}, txt={preview!r})"
             errors.append(err_msg)
             logger.warning("Fish Audio %s", err_msg)
+            # بستن سوکت keep-alive گیرکرده تا تلاش بعدی روی اتصال تازه برود
+            await close_audio_http()
             if timeout_hits >= MAX_READ_TIMEOUT_RETRIES:
                 break
         except Exception as exc:
