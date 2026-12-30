@@ -7,6 +7,7 @@ import os
 import re
 import tempfile
 import time
+import uuid
 from collections import OrderedDict
 from html import unescape as html_unescape
 from urllib.parse import quote_plus, unquote
@@ -491,11 +492,10 @@ async def save_cached_music_entry(artist_en: str, title_en: str, entry: dict) ->
     }
     _put_lru(_music_fid_mem_cache, unified_key, payload)
 
-    await _redis_cmd("SET", unified_key, json.dumps(payload, ensure_ascii=False), "EX", MUSIC_CACHE_TTL_SEC)
-
+    # وقتی Worker متصل است، کش فقط در استخر ۱۲ نودی Worker ذخیره می‌شود تا سهمیه Core Redis مصرف نشود
     if WORKER_URL and WORKER_SECRET:
         try:
-            await _get_redis_http().post(
+            resp = await _get_redis_http().post(
                 f"{WORKER_URL}/api/cache/music",
                 headers={
                     "X-Worker-Secret": WORKER_SECRET,
@@ -504,8 +504,12 @@ async def save_cached_music_entry(artist_en: str, title_en: str, entry: dict) ->
                 json={"track_hash": track_hash, "bot_tag": "main", "payload": payload},
                 timeout=8.0,
             )
-        except Exception:
-            pass
+            if resp.status_code == 200 and (resp.json() or {}).get("ok"):
+                return
+        except Exception as exc:
+            logger.debug("Worker music cache save failed; falling back to Core Redis: %s", exc)
+
+    await _redis_cmd("SET", unified_key, json.dumps(payload, ensure_ascii=False), "EX", MUSIC_CACHE_TTL_SEC)
 
 
 # ==============================================================================
@@ -1128,7 +1132,8 @@ async def _download_persian_mp3_via_serper(meta: dict) -> tuple[bytes, str, str]
                 ctype = (r.headers.get("content-type") or "").lower()
                 if "text/html" in ctype:
                     continue
-                clen = int(r.headers.get("content-length") or 0)
+                cl_raw = (r.headers.get("content-length") or "").strip()
+                clen = int(cl_raw) if cl_raw.isdigit() else 0
                 if clen > MAX_MUSIC_BYTES:
                     continue
 
@@ -1161,15 +1166,25 @@ async def _download_persian_mp3_via_serper(meta: dict) -> tuple[bytes, str, str]
 # ۵. لایه دوم و سوم دانلود: SoundCloud و YouTube با جستجوی سبک extract_flat
 # ==============================================================================
 def _prepare_yt_cookies_file() -> str | None:
+    """نوشتن اتمیک فایل کوکی یوتیوب برای جلوگیری از تداخل هم‌زمانی."""
     if not YT_COOKIES_B64:
         return None
     cookie_path = "/tmp/octa_yt_cookies.txt"
+    if os.path.exists(cookie_path) and os.path.getsize(cookie_path) > 20:
+        return cookie_path
+    tmp_path = f"{cookie_path}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         raw = base64.b64decode(YT_COOKIES_B64)
-        with open(cookie_path, "wb") as f:
+        with open(tmp_path, "wb") as f:
             f.write(raw)
+        os.replace(tmp_path, cookie_path)
         return cookie_path
     except Exception as exc:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
         logger.warning("Invalid YT_COOKIES_B64: %s", exc)
         return None
 
