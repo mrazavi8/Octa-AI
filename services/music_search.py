@@ -665,6 +665,7 @@ async def detect_music_search_request(
         "- Set is_music_search=false ONLY if user explicitly wants AI to GENERATE/CREATE/COMPOSE a new song, OR asks for lyrics/translation/info.\n"
         "- Set is_ambiguous=true when EITHER the song title is missing OR the artist name is NOT mentioned by the user.\n"
         "- Do NOT invent or guess an artist name if the user did not mention one; leave artist_en and artist_fa empty.\n"
+        "- ALWAYS separate song title and artist name cleanly, even if you think that artist never sang that song (extract the exact artist the user asked for; never merge artist and title into one field).\n"
         "- For Persian songs, ALWAYS provide accurate natural Finglish/English spelling for song_title_en and artist_en."
     )
 
@@ -717,7 +718,7 @@ async def search_itunes_tracks(term: str, limit: int = 5) -> list[dict]:
     if not term.strip():
         return []
     try:
-        url = f"https://itunes.apple.com/search?term={quote_plus(term)}&media=music&entity=song&limit={limit}"
+        url = f"[https://itunes.apple.com/search?term=](https://itunes.apple.com/search?term=){quote_plus(term)}&media=music&entity=song&limit={limit}"
         resp = await _get_http().get(url, timeout=6.0)
         if resp.status_code != 200:
             return []
@@ -745,7 +746,7 @@ async def search_deezer_tracks(term: str, limit: int = 5) -> list[dict]:
     if not term.strip():
         return []
     try:
-        url = f"https://api.deezer.com/search?q={quote_plus(term)}&limit={limit}"
+        url = f"[https://api.deezer.com/search?q=](https://api.deezer.com/search?q=){quote_plus(term)}&limit={limit}"
         resp = await _get_http().get(url, timeout=6.0)
         if resp.status_code != 200:
             return []
@@ -1009,7 +1010,7 @@ async def _serper_web_search(query: str, is_persian: bool = True) -> list[dict]:
     for key in keys:
         try:
             resp = await _get_http().post(
-                "https://google.serper.dev/search",
+                "[https://google.serper.dev/search](https://google.serper.dev/search)",
                 headers={"X-API-KEY": key, "Content-Type": "application/json"},
                 json=payload,
                 timeout=8.0,
@@ -1080,6 +1081,43 @@ async def _scrape_mp3_links_from_page(page_url: str, want_remix: bool) -> list[t
         return []
 
 
+def _page_matches_music_meta(page_title: str, page_url: str, meta: dict) -> bool:
+    hay = _normalize_track_part(f"{page_title} {unquote(page_url)}")
+    if not hay:
+        return False
+
+    stop = {"دانلود", "آهنگ", "اهنگ", "موزیک", "جدید", "کامل", "با", "از", "در", "به", "و", "mp3", "320", "128"}
+
+    def _toks(s: str) -> list[str]:
+        return [t for t in _normalize_track_part(s).split() if len(t) >= 2 and t not in stop]
+
+    a_fa = _toks(meta.get("artist_fa") or "")
+    a_en = _toks(meta.get("artist_en") or "")
+    s_fa = _toks(meta.get("song_title_fa") or "")
+    s_en = _toks(meta.get("song_title_en") or "")
+
+    # اگر خواننده مشخص شده باشد، حتماً باید در عنوان صفحه یا لینک وجود داشته باشد
+    if a_fa or a_en:
+        a_ok_fa = bool(a_fa) and sum(1 for t in a_fa if t in hay) >= max(1, (len(a_fa) + 1) // 2)
+        a_ok_en = bool(a_en) and sum(1 for t in a_en if t in hay) >= max(1, (len(a_en) + 1) // 2)
+        if not (a_ok_fa or a_ok_en):
+            return False
+
+    # عنوان آهنگ هم باید حداقل نیمی از کلماتش تطابق داشته باشد
+    if s_fa or s_en:
+        s_ok_fa = bool(s_fa) and sum(1 for t in s_fa if t in hay) >= max(1, (len(s_fa) + 1) // 2)
+        s_ok_en = bool(s_en) and sum(1 for t in s_en if t in hay) >= max(1, (len(s_en) + 1) // 2)
+        if not (s_ok_fa or s_ok_en):
+            return False
+
+    # در حالت Fallback که خواننده جدا نشده، باید بخش عمده کلمات (۶۵٪+) در صفحه باشد
+    if not (a_fa or a_en) and len(s_fa) >= 3:
+        if sum(1 for t in s_fa if t in hay) / len(s_fa) < 0.65:
+            return False
+
+    return True
+
+
 async def _download_persian_mp3_via_serper(meta: dict) -> tuple[bytes, str, str] | None:
     """لایه ۱: اسکرپ موازی سایت‌های فارسی و دانلود مستقیم فایل MP3 استودیویی"""
     pages: list[str] = []
@@ -1091,7 +1129,11 @@ async def _download_persian_mp3_via_serper(meta: dict) -> tuple[bytes, str, str]
         q_fa = meta.get("query_fa") or f"دانلود آهنگ {meta.get('song_title_fa') or meta.get('song_title_en')} {meta.get('artist_fa') or meta.get('artist_en')}"
         organic = await _serper_web_search(f"{q_fa} mp3", is_persian=True)
         scored_pages = sorted(
-            [(_score_fa_page(str(item.get("link") or "")), str(item.get("link") or "")) for item in organic],
+            [
+                (_score_fa_page(str(item.get("link") or "")), str(item.get("link") or ""))
+                for item in organic
+                if _page_matches_music_meta(str(item.get("title") or ""), str(item.get("link") or ""), meta)
+            ],
             key=lambda x: x[0],
             reverse=True,
         )
@@ -1190,7 +1232,12 @@ def _prepare_yt_cookies_file() -> str | None:
 
 
 def _ytdlp_search_and_download_sync(
-    search_prefix: str, query: str, target_tokens: set[str], want_remix: bool = False
+    search_prefix: str,
+    query: str,
+    target_tokens: set[str],
+    want_remix: bool = False,
+    artist_tokens: set[str] | None = None,
+    title_tokens: set[str] | None = None,
 ) -> tuple[bytes, str, str] | None:
     if yt_dlp is None:
         return None
@@ -1218,6 +1265,9 @@ def _ytdlp_search_and_download_sync(
             logger.warning("yt-dlp flat search (%s) failed: %s", search_prefix, exc)
             return None
 
+        a_toks = {t for t in (artist_tokens or set()) if len(t) >= 2}
+        t_toks = {t for t in (title_tokens or set()) if len(t) >= 2}
+
         best_entry = None
         best_url = ""
         best_score = -100
@@ -1226,11 +1276,11 @@ def _ytdlp_search_and_download_sync(
             if not url:
                 vid_id = str(e.get("id") or "").strip()
                 if is_yt and vid_id:
-                    url = f"https://www.youtube.com/watch?v={vid_id}"
+                    url = f"[https://www.youtube.com/watch?v=](https://www.youtube.com/watch?v=){vid_id}"
                 else:
                     continue
             if is_yt and not url.startswith("http"):
-                url = f"https://www.youtube.com/watch?v={url}"
+                url = f"[https://www.youtube.com/watch?v=](https://www.youtube.com/watch?v=){url}"
 
             dur = int(float(e.get("duration") or 0))
             if dur > 0 and (dur < MIN_DURATION_SEC or dur > MAX_DURATION_SEC):
@@ -1240,6 +1290,10 @@ def _ytdlp_search_and_download_sync(
             combined = f"{title_low} {uploader_low}"
             if not want_remix and any(w in title_low for w in ("remix", "slowed", "reverb", "8d", "cover", "karaoke", "instrumental")):
                 continue
+            if a_toks and sum(1 for t in a_toks if t in combined) < max(1, (len(a_toks) + 1) // 2):
+                continue
+            if t_toks and sum(1 for t in t_toks if t in combined) < max(1, (len(t_toks) + 1) // 2):
+                continue
             score = sum(3 for t in target_tokens if len(t) >= 2 and t in combined)
             if 120 <= dur <= 390:
                 score += 2
@@ -1248,7 +1302,7 @@ def _ytdlp_search_and_download_sync(
                 best_entry = e
                 best_url = url
 
-        if not best_entry or not best_url:
+        if not best_entry or not best_url or best_score < 3:
             return None
 
         dl_opts = {
@@ -1606,6 +1660,8 @@ async def find_and_prepare_music(req: dict) -> dict:
     ext = ".mp3"
     engine = ""
     fallback_cover_url = meta.get("cover_url") or ""
+    artist_toks = set(re.findall(r"[a-z0-9]+", artist_en.lower()))
+    title_toks = set(re.findall(r"[a-z0-9]+", title_en.lower()))
 
     # لایه ۱: آهنگ‌های ایرانی با اسکرپ موازی Serper
     if meta.get("is_persian"):
@@ -1623,6 +1679,8 @@ async def find_and_prepare_music(req: dict) -> dict:
             sc_query,
             target_tokens,
             bool(meta.get("is_remix")),
+            artist_toks,
+            title_toks,
         )
         if res_sc:
             raw_audio, ext, sc_thumb = res_sc
@@ -1649,6 +1707,8 @@ async def find_and_prepare_music(req: dict) -> dict:
             yt_query,
             target_tokens,
             bool(meta.get("is_remix")),
+            artist_toks,
+            title_toks,
         )
         if res_yt:
             raw_audio, ext, yt_thumb = res_yt
