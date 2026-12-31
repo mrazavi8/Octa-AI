@@ -1164,3 +1164,79 @@ def convert_asset_text(
         [InlineKeyboardButton("🏠 منوی اصلی", callback_data="mn:home")],
     ])
     return "\n".join(lines), kb
+
+
+# ==============================================================================
+# ۴. تشخیص خودکار نرخ و تبدیل ارز/طلا/کریپتو در چت عادی
+# ==============================================================================
+_CHAT_FX_INTENT_RE = re.compile(
+    r"(?:قیمت|نرخ|مظنه|چند\s*(?:تومن|تومان|ریال|دلار|یورو)|چنده|چند\s*است|چقدره|چقدر\s*میشه|چقد\s*میشه|معادل|تبدیل)",
+    re.IGNORECASE,
+)
+_CHAT_FX_OVERVIEW_MAP: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^(?:قیمت|نرخ|تابلو)\s*(?:لحظه\s*ای\s*)?(?:ارزها|ارز|دلار\s*و\s*ارز)$"), "fiat"),
+    (re.compile(r"^(?:قیمت|نرخ|تابلو)\s*(?:لحظه\s*ای\s*)?(?:طلا\s*و\s*سکه|طلا|سکه)$"), "gold"),
+    (re.compile(r"^(?:قیمت|نرخ|تابلو)\s*(?:لحظه\s*ای\s*)?(?:ارز\s*دیجیتال|ارزهای\s*دیجیتال|کریپتو|رمزارزها?)$"), "crypto"),
+)
+# کلماتی که به‌تنهایی ممکن است در جملات عادی بیایند (مثل «یک بیت شعر» یا «پایتخت عراق»)
+_AMBIGUOUS_SINGLE_ALIASES: set[str] = {
+    "بیت", "تون", "گرمی", "ین", "چین", "عراق", "کانادا", "استرالیا",
+    "عربستان", "کویت", "قطر", "عمان", "امامی", "بهار", "نیم", "ربع",
+    "دوج", "اتر", "نقره", "طلا", "طلای", "سکه",
+}
+_CHAT_FX_FILLER_RE = re.compile(
+    r"\b(?:قیمت|نرخ|مظنه|لحظه|ای|الان|امروز|روز|بازار|آزاد|چند|چنده|چقد|چقدر|میشه|میشود|است|هست|"
+    r"یک|یه|تومان|تومانه|تومن|تومنه|تومنی|ریال|ریاله|به|در|تبدیل|معادل|حساب|کن|بگو|لطفا|لطفاً|"
+    r"میلیارد|ملیارد|میلیون|ملیون|میل|هزار|billion|million|thousand)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_chat_currency_query(raw_text: str) -> tuple[str, str] | None:
+    """
+    تشخیص دقیق و بدون خطای سؤالات نرخ/تبدیل ارز، طلا و کریپتو در چت عادی:
+    - خروجی ("tab", "fiat"|"gold"|"crypto") یا ("convert", raw_text) یا None
+    """
+    norm = _normalize_query_text(raw_text)
+    if not norm or len(norm) > 90 or "\n" in (raw_text or ""):
+        return None
+
+    for pat, tab_name in _CHAT_FX_OVERVIEW_MAP:
+        if pat.fullmatch(norm):
+            return "tab", tab_name
+
+    masked = norm
+    matched_aliases: list[tuple[str, str]] = []
+    for alias, code in _SORTED_ALIASES:
+        while True:
+            m = _alias_matches_at(masked, alias)
+            if not m:
+                break
+            matched_aliases.append((alias, code))
+            masked = masked[: m.start()] + (" " * (m.end() - m.start())) + masked[m.end() :]
+
+    if not matched_aliases:
+        return None
+
+    # اگر فقط تومان/ریال بدون هیچ دارایی دیگری باشد، درخواست تبدیل نیست
+    codes = {c for _, c in matched_aliases}
+    if codes <= {"TMN", "IRR"}:
+        return None
+
+    has_number = bool(re.search(r"\d", masked))
+    has_price_intent = bool(_CHAT_FX_INTENT_RE.search(norm))
+    has_clear_alias = any(alias not in _AMBIGUOUS_SINGLE_ALIASES for alias, _ in matched_aliases)
+
+    rem = re.sub(r"\d[\d,]*(?:[./]\d+)?", " ", masked)
+    rem = _CHAT_FX_FILLER_RE.sub(" ", rem)
+    rem = re.sub(r"[^\w\u0600-\u06ff]+", "", rem).strip()
+
+    # حالت ۱: عبارت کوتاه و خالص تبدیل (مثل «۳ دلار»، «۳ دلار چند تومن میشه؟»، «یک دلار چند تومانه»، «2 سکه امامی»)
+    if rem == "" and (has_price_intent or (has_number and has_clear_alias)):
+        return "convert", raw_text
+
+    # حالت ۲: جمله دارای نیت صریح قیمت/تبدیل با نام دارایی غیرمبهم (مثل «قیمت دلار امروز چنده؟»، «نرخ بیت کوین الان»)
+    if has_price_intent and has_clear_alias and len(rem) <= 6:
+        return "convert", raw_text
+
+    return None
