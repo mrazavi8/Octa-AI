@@ -61,7 +61,12 @@ from handlers.utils import (
 )
 from handlers.voice_ui import _send_tts_voice_reply
 from services.audio import transcribe_voice
-from services.currency import convert_asset_text, get_market_snapshot
+from services.currency import (
+    convert_asset_text,
+    detect_chat_currency_query,
+    get_market_snapshot,
+    render_market_view,
+)
 from services.image_search import search_and_download_images
 from services.media import edit_image, generate_image
 from services.music import generate_music
@@ -702,7 +707,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 return
 
             if spoken_find or (
-                not raw_caption_or_text and is_meaningless_transcription(transcribed)
+                not translating and not raw_caption_or_text and is_meaningless_transcription(transcribed)
             ):
                 history = await load_user_history(user_id)
                 current_text = transcribed or raw_caption_or_text
@@ -889,6 +894,36 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         elif active_mode == "music_search":
             menu_music_search = True
             await clear_user_state(user_id)
+
+        # --- تشخیص خودکار نرخ و تبدیل ارز/طلا/کریپتو در چت عادی ---
+        if (
+            not active_mode
+            and current_text
+            and not img_bytes_list
+            and not replied
+            and not is_forwarded
+            and not social_url
+        ):
+            fx_hit = detect_chat_currency_query(current_text)
+            if fx_hit:
+                fx_kind, fx_val = fx_hit
+                snap = await get_market_snapshot()
+                if fx_kind == "tab":
+                    fx_text, fx_kb = render_market_view(snap, tab=fx_val, unit="tmn")
+                else:
+                    fx_text, fx_kb = convert_asset_text(fx_val, snap, unit="tmn")
+                if fx_text:
+                    await _clear_status()
+                    await _tg_retry(
+                        lambda: msg.reply_text(
+                            fx_text,
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=fx_kb,
+                            reply_to_message_id=msg.message_id,
+                        )
+                    )
+                    bot_state.last_success_info = "Currency Auto-Detect"
+                    return
 
         # --- کش پاسخ‌های کانونیکال: فقط پیام متنی مستقل و خارج از حالت‌های منو ---
         if (
