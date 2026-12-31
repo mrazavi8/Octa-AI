@@ -177,7 +177,7 @@ async def _deliver_found_music(
                         audio=io.BytesIO(res["mp3_bytes"]),
                         filename=filename,
                         title=title_en,
-                        performer=BOT_USERNAME,
+                        performer=(res.get("artist_en") or artist_disp or BOT_USERNAME),
                         duration=res.get("duration") or None,
                         thumbnail=io.BytesIO(res["thumb_bytes"]) if res.get("thumb_bytes") else None,
                         caption=caption,
