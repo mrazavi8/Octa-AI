@@ -36,7 +36,7 @@ FISH_TTS_URL = "https://api.fish.audio/v1/tts"
 FISH_QUOTA_COOLDOWN = 6 * 3600   # ۶ ساعت استراحت برای اتمام اعتبار یا خطای کلید
 FISH_RATE_COOLDOWN = 300         # ۵ دقیقه استراحت برای محدودیت نرخ درخواست (429)
 FISH_TEMP_COOLDOWN = 120         # ۲ دقیقه استراحت برای خطای موقت سرور
-MAX_READ_TIMEOUT_RETRIES = 2     # سقف تکرار تایم‌اوت برای هر تکه
+MAX_READ_TIMEOUT_RETRIES = 3     # سقف تکرار تایم‌اوت برای هر تکه
 
 # تنظیمات تکه‌بندی موازی برای افزایش سرعت تحویل ویس‌های متوسط و بلند
 TTS_CHUNK_THRESHOLD = 280        # متن‌های کوتاه‌تر در یک درخواست تکی ارسال می‌شوند
@@ -74,7 +74,7 @@ def _get_fish_http() -> httpx.AsyncClient:
     loop_id = id(asyncio.get_running_loop())
     if _fish_http is None or _fish_http.is_closed or _fish_http_loop_id != loop_id:
         _fish_http = httpx.AsyncClient(
-            timeout=httpx.Timeout(45.0, connect=8.0),
+            timeout=httpx.Timeout(60.0, connect=8.0),
             limits=httpx.Limits(max_keepalive_connections=15, max_connections=30),
         )
         _fish_http_loop_id = loop_id
@@ -198,8 +198,8 @@ def _pick_voice_id(gender: str) -> str:
 
 def _read_timeout_for_chunk(chunk_text: str, is_fa: bool) -> float:
     if not is_fa:
-        return 25.0 if len(chunk_text) < 280 else 38.0
-    return 48.0 if len(chunk_text) >= 320 else 36.0
+        return 42.0 if len(chunk_text) < 280 else 55.0
+    return 50.0 if len(chunk_text) >= 320 else 40.0
 
 
 def build_tts_cache_key(
@@ -212,9 +212,13 @@ def build_tts_cache_key(
     if not clean:
         return ""
     norm = re.sub(r"\s+", " ", clean.replace("ي", "ی").replace("ك", "ک")).strip()
-    has_cjk = bool(_CJK_CHAR_RE.search(clean))
-    resolved_vid = "default-cjk" if has_cjk else ((voice_id or "").strip() or _pick_voice_id(gender) or gender)
-    lat = _resolve_latency(latency)
+    is_fa = _is_predominantly_persian(clean)
+    resolved_vid = (
+        ((voice_id or "").strip() or _pick_voice_id(gender) or gender)
+        if is_fa
+        else "default-intl"
+    )
+    lat = "auto" if FISH_AUDIO_MODEL.lower() == "s3-pro-free" else _resolve_latency(latency)
     seed = f"{FISH_AUDIO_MODEL}|opus-{lat}|{resolved_vid}|{norm}"
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
 
@@ -295,7 +299,10 @@ async def _concat_audio_chunks_to_ogg(chunks: list[bytes]) -> bytes:
         # اگر خروجی مستقیم Fish Audio از قبل کانتینر OGG/Opus باشد، بدون FFmpeg برمی‌گردد
         if chunks[0].startswith(b"OggS"):
             return chunks[0]
-        return await _to_telegram_ogg(chunks[0], ext=".opus")
+        is_mp3 = chunks[0][:3] == b"ID3" or (
+            len(chunks[0]) > 1 and chunks[0][0] == 0xFF and (chunks[0][1] & 0xE0) == 0xE0
+        )
+        return await _to_telegram_ogg(chunks[0], ext=".mp3" if is_mp3 else ".opus")
 
     temp_files: list[str] = []
     out_path = ""
@@ -344,6 +351,7 @@ async def _fish_audio_tts(
     latency: str | None = None,
     use_reference: bool = True,
     read_timeout: float = 40.0,
+    audio_format: str = "opus",
 ) -> bytes:
     lat = _resolve_latency(latency)
     headers = {
@@ -353,7 +361,7 @@ async def _fish_audio_tts(
     }
     payload: dict[str, object] = {
         "text": text,
-        "format": "opus",
+        "format": audio_format,
     }
     # روی مدل s3-pro-free حالت پیش‌فرض خودکار balanced است
     if FISH_AUDIO_MODEL.lower() != "s3-pro-free":
@@ -395,7 +403,9 @@ async def _synthesize_single_chunk(
     timeout_hits = 0
 
     for acc_num, api_key in ordered_keys:
-        use_ref = (not has_cjk) and (is_fa or timeout_hits == 0)
+        # برای زبان‌های غیرفارسی (روسی، انگلیسی، عربی، چینی و...) مستقیم صدای چندزبانه پیش‌فرض Fish Audio استفاده می‌شود
+        use_ref = is_fa and (not has_cjk)
+        fmt = "mp3" if timeout_hits > 0 else "opus"
         try:
             audio_bytes = await _fish_audio_tts(
                 api_key,
@@ -405,6 +415,7 @@ async def _synthesize_single_chunk(
                 latency=lat,
                 use_reference=use_ref,
                 read_timeout=read_timeout,
+                audio_format=fmt,
             )
             _fish_cooldowns.pop(api_key, None)
             return audio_bytes, acc_num, use_ref
@@ -431,7 +442,7 @@ async def _synthesize_single_chunk(
                 _fish_cooldowns[api_key] = time.monotonic() + FISH_TEMP_COOLDOWN
         except httpx.ReadTimeout:
             timeout_hits += 1
-            mode_note = "ref" if use_ref else "default-voice"
+            mode_note = f"{'ref' if use_ref else 'default-voice'}/{fmt}"
             preview = chunk_text[:30].replace("\n", " ")
             err_msg = (
                 f"Acc#{acc_num} -> ReadTimeout "
