@@ -1074,20 +1074,14 @@ def parse_currency_query(raw_text: str) -> tuple[float, str, str] | None:
     return amount, src, dst
 
 
-def convert_asset_text(
-    raw_text: str,
+def render_conversion_result(
+    amount: float,
+    src: str,
+    dst: str,
     snapshot: dict[str, Any],
     unit: str = "tmn",
-) -> tuple[str | None, InlineKeyboardMarkup | None]:
-    parsed = parse_currency_query(raw_text)
-    if not parsed:
-        return None, None
-
-    amount, src, dst = parsed
+) -> tuple[str, InlineKeyboardMarkup]:
     u_norm = "irr" if unit == "irr" else "tmn"
-    if dst == "TMN" and u_norm == "irr" and "توم" not in raw_text:
-        dst = "IRR"
-
     tmn = snapshot.get("tmn") or {}
     crypto = snapshot.get("crypto") or {}
     er = snapshot.get("er_rates") or {}
@@ -1151,11 +1145,24 @@ def convert_asset_text(
     lines.append("")
     lines.append(_source_badge(snapshot))
 
+    amt_tok = f"{amount:.10g}"
+    cur_unit = "irr" if dst == "IRR" else ("tmn" if dst == "TMN" else u_norm)
+    ref_cb = f"fx:cr:{cur_unit}:{src}:{dst}:{amt_tok}"
+    if len(ref_cb) > 64:
+        ref_cb = "fx:ref:conv"
+
+    top_row: list[InlineKeyboardButton] = []
+    if dst in ("TMN", "IRR"):
+        next_unit = "tmn" if dst == "IRR" else "irr"
+        next_dst = "TMN" if dst == "IRR" else "IRR"
+        unit_lbl = "🔁 نمایش به تومان" if dst == "IRR" else "🔁 نمایش به ریال"
+        unit_cb = f"fx:cu:{next_unit}:{src}:{next_dst}:{amt_tok}"
+        if len(unit_cb) <= 64:
+            top_row.append(InlineKeyboardButton(unit_lbl, callback_data=unit_cb))
+    top_row.append(InlineKeyboardButton("🔄 بروزرسانی نرخ", callback_data=ref_cb))
+
     kb = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("🔁 تومان / ریال", callback_data="fx:unit:conv"),
-            InlineKeyboardButton("🔄 بروزرسانی نرخ", callback_data="fx:ref:conv"),
-        ],
+        top_row,
         [
             InlineKeyboardButton("💵 تابلو ارزها", callback_data="fx:tab:fiat"),
             InlineKeyboardButton("🪙 طلا و سکه", callback_data="fx:tab:gold"),
@@ -1164,6 +1171,23 @@ def convert_asset_text(
         [InlineKeyboardButton("🏠 منوی اصلی", callback_data="mn:home")],
     ])
     return "\n".join(lines), kb
+
+
+def convert_asset_text(
+    raw_text: str,
+    snapshot: dict[str, Any],
+    unit: str = "tmn",
+) -> tuple[str | None, InlineKeyboardMarkup | None]:
+    parsed = parse_currency_query(raw_text)
+    if not parsed:
+        return None, None
+
+    amount, src, dst = parsed
+    u_norm = "irr" if unit == "irr" else "tmn"
+    if dst == "TMN" and u_norm == "irr" and "توم" not in raw_text:
+        dst = "IRR"
+
+    return render_conversion_result(amount, src, dst, snapshot, unit=u_norm)
 
 
 # ==============================================================================
