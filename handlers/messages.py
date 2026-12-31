@@ -10,8 +10,6 @@ import time
 from collections import deque
 
 from telegram import (
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
     InputMediaPhoto,
     Message,
     Update,
@@ -34,8 +32,10 @@ from handlers.music_ui import (
     _attach_bg_music_button,
     _attach_social_music_button,
     _deliver_found_music,
+    build_music_suggestions_markup,
+    suggest_music_candidates,
 )
-from handlers.state import MAX_PICK_CACHE, MAX_TTS_REPLY_CACHE, bot_state, lru_put
+from handlers.state import MAX_TTS_REPLY_CACHE, bot_state, lru_put
 from handlers.utils import (
     _TRANSLATE_REPLY_CMD_RE,
     _consume_task_exc,
@@ -86,7 +86,6 @@ from services.music_recognize import (
 from services.music_search import (
     build_fallback_music_request,
     detect_music_search_request,
-    fetch_track_options,
     is_explicit_music_download_intent,
 )
 from services.router import route_intent
@@ -628,7 +627,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                             user_id,
                             history,
                             current_text or f"[لینک شبکه اجتماعی: {social_dl_url}]",
-                            f"[محتوای لینک دانلود و ارسال شد: {social_dl_url}]",
+                            f"[محتوای لینک دانلود و ارسال شد: {social_url}]",
                         )
                 finally:
                     bot_state.active_social_dl_users.discard(user_id)
@@ -963,9 +962,21 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         music_req = None
         if menu_music_search:
             if current_text:
-                music_req = await detect_music_search_request(
-                    current_text, list(history)
-                ) or build_fallback_music_request(current_text)
+                music_req = (
+                    await detect_music_search_request(current_text, list(history))
+                    or build_fallback_music_request(current_text)
+                    or {
+                        "is_ambiguous": True,
+                        "is_persian": True,
+                        "is_remix": False,
+                        "song_title_en": "",
+                        "artist_en": "",
+                        "song_title_fa": "",
+                        "artist_fa": "",
+                        "query_fa": "",
+                        "raw_query": current_text,
+                    }
+                )
             if not music_req:
                 await _clear_status()
                 await msg.reply_text(
@@ -987,6 +998,18 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 else current_text
             )
             music_req = await detect_music_search_request(music_input, list(history))
+            if not music_req and is_explicit_music_download_intent(current_text):
+                music_req = build_fallback_music_request(current_text) or {
+                    "is_ambiguous": True,
+                    "is_persian": True,
+                    "is_remix": False,
+                    "song_title_en": "",
+                    "artist_en": "",
+                    "song_title_fa": "",
+                    "artist_fa": "",
+                    "query_fa": "",
+                    "raw_query": current_text,
+                }
 
         if music_req:
             if user_id in bot_state.active_music_search_users:
@@ -994,36 +1017,26 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 return
 
             if music_req.get("is_ambiguous"):
-                options = await fetch_track_options(music_req, limit=5)
-                has_song_hint = bool(music_req.get("song_title_en") or music_req.get("song_title_fa"))
-                if len(options) == 1 and has_song_hint:
-                    music_req = options[0]
-                elif options:
-                    rows = []
-                    base_ts = int(time.time() * 1000) % 1_000_000
-                    for idx, opt in enumerate(options):
-                        tok = f"{user_id % 10000}_{base_ts}_{idx}"
-                        lru_put(
-                            bot_state.music_search_pick_cache,
-                            tok,
-                            {**opt, "orig_msg_id": msg.message_id},
-                            MAX_PICK_CACHE,
-                        )
-                        t_lbl = opt.get("song_title_fa") or opt["song_title_en"]
-                        a_lbl = opt.get("artist_fa") or opt.get("artist_en") or ""
-                        lbl = f"🎵 {t_lbl} — {a_lbl}" if a_lbl else f"🎵 {t_lbl}"
-                        rows.append([InlineKeyboardButton(lbl[:60], callback_data=f"ms:pick:{tok}")])
-                    rows.append([InlineKeyboardButton("❌ بستن", callback_data="ms:close")])
-                    await _clear_status()
+                options = await suggest_music_candidates(
+                    music_req, raw_user_text=current_text, limit=3, drop_artist=False
+                )
+                await _clear_status()
+                if options:
+                    kb = build_music_suggestions_markup(options, user_id, msg.message_id)
                     await _tg_retry(
                         lambda: msg.reply_text(
-                            "🎧 <b>کدوم آهنگ رو برات بفرستم؟</b>\nیکی از گزینه‌های زیر را انتخاب کن:",
+                            "🎧 <b>منظورت کدوم یکی از این آهنگ‌هاست؟</b>\nروی آهنگ مورد نظرت بزن تا برات بفرستم:",
                             parse_mode=ParseMode.HTML,
-                            reply_markup=InlineKeyboardMarkup(rows),
+                            reply_markup=kb,
                             reply_to_message_id=msg.message_id,
                         )
                     )
-                    return
+                else:
+                    await msg.reply_text(
+                        "🎧 نتونستم دقیق متوجه بشم منظورت کدوم آهنگه؛ لطفاً اسم آهنگ و خواننده رو واضح‌تر بنویس تا برات پیدا کنم.",
+                        reply_to_message_id=msg.message_id,
+                    )
+                return
 
             if is_private:
                 await _clear_status()
@@ -1031,6 +1044,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 await _ensure_status("🎧 در حال جستجو و آماده‌سازی موزیک...")
 
             bot_state.active_music_search_users.add(user_id)
+            not_found_exc: RuntimeError | None = None
             try:
                 res = await _deliver_found_music(
                     context.bot,
@@ -1048,9 +1062,31 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     current_text,
                     f"[فایل موزیک ارسال شد: {res['title_en']} ({res.get('artist_display') or res.get('artist_en', '')})]",
                 )
+                return
+            except RuntimeError as dl_exc:
+                not_found_exc = dl_exc
             finally:
                 bot_state.active_music_search_users.discard(user_id)
-            return
+
+            # وقتی ترکیب دقیق آهنگ و خواننده پیدا نشد (غلط املایی یا خواننده اشتباه) ← پیشنهاد ۳ آهنگ واقعی
+            if not_found_exc is not None:
+                suggestions = await suggest_music_candidates(
+                    music_req, raw_user_text=current_text, limit=3, drop_artist=True
+                )
+                await _clear_status()
+                if suggestions:
+                    kb = build_music_suggestions_markup(suggestions, user_id, msg.message_id)
+                    await _tg_retry(
+                        lambda: msg.reply_text(
+                            "🎧 <b>نتونستم دقیقاً همین آهنگ و خواننده رو پیدا کنم.</b>\n"
+                            "شاید منظورت یکی از این آهنگ‌ها بوده؟ روی هر کدوم بزنی برات می‌فرستم:",
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=kb,
+                            reply_to_message_id=msg.message_id,
+                        )
+                    )
+                    return
+                raise not_found_exc
 
         if forced_intent is not None:
             intent = forced_intent
