@@ -12,7 +12,11 @@ from config import BRAND_NAME, DAILY_MUSIC_LIMIT
 from handlers.state import bot_state
 from handlers.utils import _fire_and_forget, _is_admin, _safe_delete, _tg_retry
 from handlers.voice_ui import _build_setvoice_home_view
-from services.currency import get_market_snapshot, render_market_view
+from services.currency import (
+    get_market_snapshot,
+    render_conversion_result,
+    render_market_view,
+)
 from services.menu_builder import ensure_menu_loaded, get_menu_node, render_user_menu
 from services.social_worker import handle_credits_command, is_worker_configured
 from services.storage import clear_user_history, register_user
@@ -307,11 +311,43 @@ async def currency_callback_handler(update: Update, context: ContextTypes.DEFAUL
         return
     parts = query.data.split(":")
     action = parts[1] if len(parts) > 1 else ""
-    req_tab = parts[2] if len(parts) > 2 else "fiat"
     user_id = update.effective_user.id
 
     st = await get_user_state(user_id) or {}
     meta = dict(st.get("meta") or {})
+
+    # ویرایش مستقیم همین کارت نتیجه تبدیل (تغییر واحد تومان/ریال یا بروزرسانی نرخ)
+    if action in ("cu", "cr") and len(parts) >= 6:
+        req_unit = "irr" if parts[2] == "irr" else "tmn"
+        src, dst = parts[3], parts[4]
+        try:
+            amount = float(parts[5])
+        except ValueError:
+            amount = 0.0
+        if not (0 < amount < 1e18):
+            await query.answer("اطلاعات این تبدیل معتبر نیست.", show_alert=True)
+            return
+
+        force_ref = action == "cr"
+        if action == "cu":
+            await query.answer(
+                "واحد نمایش روی ریال تنظیم شد" if req_unit == "irr" else "واحد نمایش روی تومان تنظیم شد"
+            )
+            if st.get("mode") == "currency":
+                meta["unit"] = req_unit
+                await set_user_state(user_id, "currency", meta)
+        else:
+            await query.answer("در حال بروزرسانی نرخ‌ها...")
+
+        snap = await get_market_snapshot(force_refresh=force_ref)
+        text, markup = render_conversion_result(amount, src, dst, snap, unit=req_unit)
+        try:
+            await query.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        except TelegramError:
+            pass
+        return
+
+    req_tab = parts[2] if len(parts) > 2 else "fiat"
     unit = "irr" if meta.get("unit") == "irr" else "tmn"
     force_ref = False
 
