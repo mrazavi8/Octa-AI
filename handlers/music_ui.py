@@ -23,12 +23,211 @@ from handlers.utils import (
 )
 from services.music_recognize import recognize_music_from_media_bytes
 from services.music_search import (
+    _call_fast_json_llm,
+    clean_english_title,
+    fetch_track_options,
     find_and_prepare_music,
     save_cached_music_entry,
     save_permanent_archive_entry,
 )
 
 logger = logging.getLogger(__name__)
+
+_PERSIAN_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
+
+
+def _norm_key_part(text: str) -> str:
+    s = (text or "").strip().lower().replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
+    s = re.sub(r"[^\w\s\u0600-\u06FF]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+async def _llm_suggest_music_tracks(
+    raw_user_text: str,
+    req: dict,
+    limit: int = 3,
+    wrong_artist_hint: bool = False,
+) -> list[dict]:
+    """پیشنهاد حداکثر ۳ آهنگ واقعی و معتبر هنگام غلط املایی، عبارت ناقص یا اشتباه بودن نام خواننده"""
+    sys_prompt = (
+        "You are a Persian & international music expert for a Telegram music bot.\n"
+        "The user's song request either had a typo, was incomplete/ambiguous (e.g. 'دانلود آهنگ یه'), "
+        "or paired a real song with the WRONG artist (e.g. 'گل یخ شادمهر عقیلی' when the real singer is 'کوروش یغمایی').\n"
+        f"Return ONLY valid JSON with up to {limit} REAL, famous, verified songs the user most likely meant:\n"
+        "{\n"
+        '  "suggestions": [\n'
+        "    {\n"
+        '      "song_title_en": "Official English or Finglish title in Title Case (ASCII only)",\n'
+        '      "artist_en": "Official English or Finglish artist name in Title Case (ASCII only)",\n'
+        '      "song_title_fa": "Persian song title if Persian song else empty",\n'
+        '      "artist_fa": "Persian artist name if Persian song else empty",\n'
+        '      "is_persian": true\n'
+        "    }\n"
+        "  ]\n"
+        "}\n\n"
+        "Strict rules:\n"
+        "- NEVER invent fake songs or fake artist collaborations.\n"
+        "- Every item MUST have both a real non-empty song title AND its real non-empty artist.\n"
+        "- If the user wrote a real song title with the wrong artist, put the REAL original singer of that song FIRST, "
+        "then other real songs with a similar title or well-known songs by the mentioned artist.\n"
+        "- If the user made a spelling typo or typed a short/incomplete phrase, suggest the 3 most likely real songs matching it."
+    )
+
+    hint_lines = [f"متن اصلی کاربر: {raw_user_text or req.get('raw_query') or ''}"]
+    if req.get("song_title_fa") or req.get("song_title_en"):
+        hint_lines.append(f"عنوان استخراج‌شده: {req.get('song_title_fa') or ''} / {req.get('song_title_en') or ''}")
+    if req.get("artist_fa") or req.get("artist_en"):
+        hint_lines.append(f"خواننده نوشته‌شده توسط کاربر: {req.get('artist_fa') or ''} / {req.get('artist_en') or ''}")
+    if wrong_artist_hint:
+        hint_lines.append(
+            "توجه: جستجوی دقیق ترکیب این آهنگ و خواننده نتیجه‌ای نداشت (احتمالاً خواننده اشتباه است یا غلط املایی دارد)."
+        )
+
+    parsed = await _call_fast_json_llm(sys_prompt, "\n".join(hint_lines))
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("suggestions"), list):
+        return []
+
+    out: list[dict] = []
+    for item in parsed["suggestions"]:
+        if not isinstance(item, dict):
+            continue
+        t_fa = str(item.get("song_title_fa") or "").strip()
+        a_fa = str(item.get("artist_fa") or "").strip()
+        raw_t_en = str(item.get("song_title_en") or "").strip()
+        raw_a_en = str(item.get("artist_en") or "").strip()
+        t_en = clean_english_title(raw_t_en, t_fa) if (raw_t_en or t_fa) else ""
+        a_en = clean_english_title(raw_a_en, a_fa) if (raw_a_en or a_fa) else ""
+        if not t_en or not a_en:
+            continue
+        is_fa = bool(item.get("is_persian")) or bool(_PERSIAN_CHAR_RE.search(t_fa + a_fa))
+        query_fa = f"دانلود آهنگ {t_fa or t_en} {a_fa or a_en}".strip() if is_fa else ""
+        out.append({
+            "is_ambiguous": False,
+            "is_persian": is_fa,
+            "is_remix": bool(req.get("is_remix")),
+            "song_title_en": t_en,
+            "artist_en": a_en,
+            "song_title_fa": t_fa,
+            "artist_fa": a_fa,
+            "query_fa": query_fa,
+            "cover_url": "",
+            "raw_query": f"{t_fa or t_en} {a_fa or a_en}".strip(),
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+async def suggest_music_candidates(
+    req: dict,
+    raw_user_text: str = "",
+    limit: int = 3,
+    drop_artist: bool = False,
+) -> list[dict]:
+    """
+    پیشنهاد دقیق ۳ آهنگ واقعی هنگام نامشخص بودن درخواست، غلط املایی یا خواننده اشتباه:
+    - در حالت drop_artist=True (وقتی دانلود با خواننده کاربر شکست خورد): جستجو بدون خواننده + پیشنهاد هوشمند LLM.
+    - در حالت مبهم/غلط املایی: ترکیب هم‌زمان iTunes/Deezer/Serper با پیشنهاد هوشمند LLM.
+    """
+    search_req = dict(req)
+    failed_en = ""
+    failed_fa = ""
+    if drop_artist:
+        failed_en = f"{_norm_key_part(req.get('artist_en', ''))}::{_norm_key_part(req.get('song_title_en', ''))}"
+        failed_fa = f"{_norm_key_part(req.get('artist_fa', ''))}::{_norm_key_part(req.get('song_title_fa', ''))}"
+        search_req["artist_en"] = ""
+        search_req["artist_fa"] = ""
+        if search_req.get("song_title_fa"):
+            search_req["query_fa"] = f"دانلود آهنگ {search_req['song_title_fa']}".strip()
+
+    has_searchable_term = bool(
+        search_req.get("song_title_en")
+        or search_req.get("song_title_fa")
+        or search_req.get("artist_en")
+        or search_req.get("artist_fa")
+    )
+
+    tasks: list = []
+    if has_searchable_term:
+        tasks.append(fetch_track_options(search_req, limit=limit + 2))
+    else:
+        async def _empty() -> list[dict]:
+            return []
+        tasks.append(_empty())
+
+    tasks.append(
+        _llm_suggest_music_tracks(
+            raw_user_text or str(req.get("raw_query") or ""),
+            req,
+            limit=limit,
+            wrong_artist_hint=drop_artist,
+        )
+    )
+
+    res_search, res_llm = await asyncio.gather(*tasks, return_exceptions=True)
+    search_opts = res_search if isinstance(res_search, list) else []
+    llm_opts = res_llm if isinstance(res_llm, list) else []
+
+    # اگر خواننده اشتباه بوده یا عنوان خیلی کوتاه/ناقص بوده (مثل «یه»)، پیشنهاد هوشمند LLM اولویت بالاتری دارد
+    title_probe = (req.get("song_title_fa") or req.get("song_title_en") or "").strip()
+    prefer_llm_first = drop_artist or (len(title_probe) <= 3 and not (req.get("artist_fa") or req.get("artist_en")))
+    ordered_pool = (llm_opts + search_opts) if prefer_llm_first else (search_opts + llm_opts)
+
+    picked: list[dict] = []
+    seen_en: set[str] = set()
+    seen_fa: set[str] = set()
+
+    for opt in ordered_pool:
+        if not isinstance(opt, dict):
+            continue
+        t_en = str(opt.get("song_title_en") or "").strip()
+        a_en = str(opt.get("artist_en") or "").strip()
+        t_fa = str(opt.get("song_title_fa") or "").strip()
+        a_fa = str(opt.get("artist_fa") or "").strip()
+        if not (t_en or t_fa) or not (a_en or a_fa):
+            continue
+
+        k_en = f"{_norm_key_part(a_en)}::{_norm_key_part(t_en)}" if (a_en and t_en) else ""
+        k_fa = f"{_norm_key_part(a_fa)}::{_norm_key_part(t_fa)}" if (a_fa and t_fa) else ""
+
+        if drop_artist and ((k_en and k_en == failed_en) or (k_fa and k_fa == failed_fa)):
+            continue
+        if (k_en and k_en in seen_en) or (k_fa and k_fa in seen_fa):
+            continue
+
+        if k_en:
+            seen_en.add(k_en)
+        if k_fa:
+            seen_fa.add(k_fa)
+
+        picked.append({**opt, "is_ambiguous": False})
+        if len(picked) >= limit:
+            break
+
+    return picked
+
+
+def build_music_suggestions_markup(
+    options: list[dict],
+    user_id: int,
+    orig_msg_id: int,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    base_ts = int(time.time() * 1000) % 1_000_000
+    for idx, opt in enumerate(options):
+        tok = f"{user_id % 10000}_{base_ts}_{idx}"
+        lru_put(
+            bot_state.music_search_pick_cache,
+            tok,
+            {**opt, "orig_msg_id": orig_msg_id},
+            MAX_PICK_CACHE,
+        )
+        t_lbl = opt.get("song_title_fa") or opt["song_title_en"]
+        a_lbl = opt.get("artist_fa") or opt.get("artist_en") or ""
+        lbl = f"🎵 {t_lbl} — {a_lbl}" if a_lbl else f"🎵 {t_lbl}"
+        rows.append([InlineKeyboardButton(lbl[:60], callback_data=f"ms:pick:{tok}")])
+    rows.append([InlineKeyboardButton("❌ بستن", callback_data="ms:close")])
+    return InlineKeyboardMarkup(rows)
 
 
 async def _archive_found_music_bg(
